@@ -103,6 +103,10 @@ class Session(object):
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
+        try:
+            p.chmod(0o600)
+        except OSError:
+            pass
         getLogger(__name__).info(f"クッキーを保存しました: {path}")
 
     @classmethod

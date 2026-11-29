@@ -59,8 +59,11 @@ class RestDbIo(object):
         quotedUrl = config("QUOTED_URL", default=None)
         key = get_secret("DB_KEY", default=None)
         if None in (queueUrl, requestUrl, key):
-            raise Exception("V0E 環境変数エラー {0} {1} {2}".format(
-                queueUrl, requestUrl, key))
+            raise Exception(
+                "V0E 環境変数エラー QUEUE_URL={0} REQUEST_URL={1} DB_KEY_SET={2}".format(
+                    bool(queueUrl), bool(requestUrl), bool(key)
+                )
+            )
         header = {'x-apikey': str(key), 'cache-control': "no-cache"}
 
         pickupQueueUrl = config("PICKUP_QUEUE_URL", default=None)

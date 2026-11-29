@@ -1,16 +1,21 @@
 FROM python:3.12-slim
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# 依存関係定義ファイルを先にコピーしてインストールし、キャッシュ効率を最大化します
+# 依存関係定義ファイルを先にコピーしてインストール
 COPY requirements.txt /app/
-RUN python -m pip install --upgrade pip setuptools wheel \
-    && pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-# 残りのソースコードをコピーしてインストールします
+# ソースコードをコピーしてインストール
 COPY . /app
-RUN pip install --no-cache-dir --no-deps .
+RUN pip install --no-cache-dir --no-deps . \
+    && useradd --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /data \
+    && chown -R appuser:appuser /app /data
+
+USER appuser
 
 CMD ["nucosen"]

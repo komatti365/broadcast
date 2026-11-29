@@ -295,9 +295,9 @@ def start_settings_reloader(database, settings_keys, config, logger):
                     update_msg = "DB設定が更新され、環境変数に反映されました:\n" + "\n".join(updated_keys)
                     reloader_logger.info(update_msg)
                     webhook = config("LOGGING_DISCORD_WEBHOOK", default="")
-                    if webhook:
+                    if webhook and webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
                         try:
-                            resp = requests.post(webhook, json={"content": update_msg})
+                            resp = requests.post(webhook, json={"content": update_msg}, timeout=10)
                             resp.raise_for_status()
                         except Exception as e:
                             reloader_logger.warning("設定更新のDiscord通知に失敗しました: %s", e)
@@ -318,8 +318,8 @@ def run():
     try:
         database = db.RestDbIo()
         settings_keys = {
-            "LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS", "REQTAGS_EXACT", "CATEGORY_TAGS", "GENRE_TAGS", "LOGGING_DISCORD_WEBHOOK",
-            "DISCORD_VIDEOINFO_WEBHOOK", "DISCORD_ON_VIDEOINFO", "DISCORD_VIDEOINFO_TEXT",
+            "LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS", "REQTAGS_EXACT", "CATEGORY_TAGS", "GENRE_TAGS",
+            "DISCORD_ON_VIDEOINFO", "DISCORD_VIDEOINFO_TEXT",
             "BROADCASTER_ON_VIDEOINFO", "BROADCASTER_VIDEOINFO_TEXT",
             "QUEUE_PRELOAD_SIZE", "NG_TAGS", "NG_TAGS_EXACT",
             "USE_OLD_VIDEO_API", "USE_OLD_QUOTE_BOT", "IGNORE_QUOTABLE_CHECK",
@@ -332,6 +332,9 @@ def run():
             "MAIN_VOLUME", "SUB_VOLUME", "DURATION_OVERWRITE",
             "QUOTE_LAYOUT",
             "NICO_REQUEST_DELAY", "NUCOSEN_AUTO_RESERVE",
+            "RESERVE_SLOTS", "RESERVE_WEEKDAYS", "RESERVE_TIMEZONE_OFFSET",
+            "RESERVE_MIN_LEAD_MINUTES", "RESERVE_MAINTENANCE_STEP_MINUTES",
+            "RESERVE_MAINTENANCE_MAX_HOURS", "RESERVE_MAX_QUALITY",
             "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
             "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
             "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE"
@@ -390,13 +393,16 @@ def run():
                 "mylist": info.get("mylist_counter", 0),
                 "description": info.get("description", ""),
                 "username": info.get("user_nickname", ""),
-                "url": f"http://nico.ms/{info.get('id', '')}"
+                "url": f"https://nico.ms/{info.get('id', '')}"
             }
             for key, value in mapping.items():
                 text = text.replace("{" + key + "}", str(value))
             return text
 
         def _send_discord_notification(url: str, content: str):
+            if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+                logger.warning("無効なDiscord Webhook URLのため通知をスキップしました")
+                return
             resp = requests.post(url, json={"content": content}, timeout=10)
             resp.raise_for_status()
 
@@ -892,7 +898,7 @@ def run():
                         try:
                             videoDetail = quote.getThumbInfo(nextVideoId)
                             discordMessage = _build_video_info_message(
-                                config("DISCORD_VIDEOINFO_TEXT", default="再生中:{title}\nhttp://nico.ms/{id} #{id}\n再生時間:{length} 再生数:{view} コメント:{comment} マイリスト:{mylist}"),
+                                config("DISCORD_VIDEOINFO_TEXT", default="再生中:{title}\nhttps://nico.ms/{id} #{id}\n再生時間:{length} 再生数:{view} コメント:{comment} マイリスト:{mylist}"),
                                 videoDetail
                             )
                             _send_discord_notification(webhook, discordMessage)

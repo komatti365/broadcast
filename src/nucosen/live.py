@@ -20,6 +20,7 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from logging import getLogger
 from typing import Any, Dict, List, Optional, Tuple
+import os
 import sys
 import time
 
@@ -38,10 +39,119 @@ class ReLoggedIn(Exception):
     pass
 
 
-config = AutoConfig(getcwd())
+_config_loader = AutoConfig(getcwd())
+
+
+def _get_conf(key: str, default: Any = "") -> str:
+    if key in os.environ:
+        return str(os.environ[key])
+    return str(_config_loader(key, default=default))
+
+
+def _get_conf_int(key: str, default: int) -> int:
+    raw = _get_conf(key, default=str(default)).strip()
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_conf_bool(key: str, default: bool = False) -> bool:
+    raw = _get_conf(key, default="true" if default else "false").strip().lower()
+    return raw in ("true", "1", "t", "y", "yes")
+
+
+config = _config_loader
 
 NetworkErrors = (HTTPError, ConnError, ReLoggedIn)
-UserAgent = str(config("NUCOSEN_UA_PREFIX", default="anonymous")) + " / NUCOSen Backend"
+UserAgent = _get_conf("NUCOSEN_UA_PREFIX", default="anonymous") + " / NUCOSen Backend"
+
+_WEEKDAY_MAP = {
+    "mon": 0, "0": 0, "月": 0,
+    "tue": 1, "1": 1, "火": 1,
+    "wed": 2, "2": 2, "水": 2,
+    "thu": 3, "3": 3, "木": 3,
+    "fri": 4, "4": 4, "金": 4,
+    "sat": 5, "5": 5, "土": 5,
+    "sun": 6, "6": 6, "日": 6,
+}
+
+
+def _get_reserve_tz() -> timezone:
+    offset_hours = max(-12, min(14, _get_conf_int("RESERVE_TIMEZONE_OFFSET", 9)))
+    return timezone(timedelta(hours=offset_hours))
+
+
+def parse_reserve_weekdays() -> set[int]:
+    raw = _get_conf("RESERVE_WEEKDAYS", default="mon,tue,wed,thu,fri,sat,sun")
+    days: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if token in _WEEKDAY_MAP:
+            days.add(_WEEKDAY_MAP[token])
+    return days or {0, 1, 2, 3, 4, 5, 6}
+
+
+def parse_reserve_slots() -> List[Tuple[int, int, Optional[int]]]:
+    """Parse RESERVE_SLOTS (e.g. '00:00,12:00' or '00:00/360,20:00/240') into sorted (hour, minute, duration_or_None)."""
+    raw = _get_conf("RESERVE_SLOTS", default="00:00,12:00")
+    slots: List[Tuple[int, int, Optional[int]]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        dur: Optional[int] = None
+        if "/" in item:
+            time_part, dur_part = item.split("/", 1)
+            try:
+                parsed_dur = int(dur_part.strip())
+                if parsed_dur > 0:
+                    dur = parsed_dur
+            except ValueError:
+                getLogger(__name__).warning("無効なスロット放送時間指定を無視します: %s", item)
+        else:
+            time_part = item
+
+        parts = time_part.strip().split(":")
+        if len(parts) != 2:
+            getLogger(__name__).warning("無効なスロット時刻指定を無視します: %s", item)
+            continue
+        try:
+            hh, mm = int(parts[0]), int(parts[1])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                slots.append((hh, mm, dur))
+        except ValueError:
+            getLogger(__name__).warning("無効なスロット時刻指定を無視します: %s", item)
+
+    if not slots:
+        slots = [(0, 0, None), (12, 0, None)]
+    slots.sort(key=lambda x: (x[0], x[1]))
+    return slots
+
+
+def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bool = True) -> Tuple[datetime, int]:
+    """Return (start_time_utc, duration_minutes) for the next allowed reservation slot."""
+    tz = _get_reserve_tz()
+    default_duration = max(30, _get_conf_int("DURATION_OVERWRITE", 720))
+    lead_minutes = max(0, _get_conf_int("RESERVE_MIN_LEAD_MINUTES", 5)) if include_lead_time else 0
+    allowed_weekdays = parse_reserve_weekdays()
+    slots = parse_reserve_slots()
+
+    base_now = datetime.now(tz=tz) if now is None else now.astimezone(tz)
+    threshold = base_now + timedelta(minutes=lead_minutes)
+
+    for day_offset in range(0, 15):
+        target_date = base_now.date() + timedelta(days=day_offset)
+        if target_date.weekday() not in allowed_weekdays:
+            continue
+        for hh, mm, slot_dur in slots:
+            candidate = datetime.combine(target_date, datetime_time(hour=hh, minute=mm, tzinfo=tz))
+            if candidate >= threshold:
+                return (candidate.astimezone(timezone.utc), slot_dur if slot_dur is not None else default_duration)
+
+    getLogger(__name__).error("E10 放送開始時刻算出エラー (フォールバック時刻を使用します)")
+    fallback = datetime.combine(base_now.date() + timedelta(days=1), datetime_time(hour=0, tzinfo=tz))
+    return (fallback.astimezone(timezone.utc), default_duration)
 
 
 @retry(
@@ -182,14 +292,10 @@ def generateLiveDict(category: str, communityId: str, tags: List[str]):
         "optionalCategories": [],
         "isTagOwnerLock": True,
         "isMemberOnly": False,
-        "isTimeshiftEnabled": (
-            False if not config("NUCOSEN_TIMESHIFT_ENABLED", default=False) else True
-        ),
-        "isUadEnabled": (
-            True if not config("NUCOSEN_USER_AD_DISABLED", default=False) else False
-        ),
+        "isTimeshiftEnabled": _get_conf_bool("NUCOSEN_TIMESHIFT_ENABLED", default=False),
+        "isUadEnabled": not _get_conf_bool("NUCOSEN_USER_AD_DISABLED", default=False),
         "isAutoCommentFilterEnabled": False,
-        "maxQuality": "6Mbps720p",
+        "maxQuality": _get_conf("RESERVE_MAX_QUALITY", default="6Mbps720p") or "6Mbps720p",
         "rightsItems": [],
         "isCppLinkable": False,
         "isCppAutoRegistration": False
@@ -231,61 +337,43 @@ def takeReservation(
 
 
 def getStartTimeOfNextLive(now: Optional[datetime] = None) -> datetime:
-    JST = timezone(timedelta(hours=9))
-    if now is None:
-        now = datetime.now(tz=JST)
-    else:
-        now = now.astimezone(JST)
-    tomorrow = now.date() + timedelta(days=1)
-    startCandidates = [
-        datetime.combine(now.date(), datetime_time(hour=0, tzinfo=JST)),
-        datetime.combine(now.date(), datetime_time(hour=12, tzinfo=JST)),
-        datetime.combine(tomorrow, datetime_time(hour=0, tzinfo=JST)),
-    ]
-    for startCandidate in startCandidates:
-        if startCandidate >= now:
-            break
-    else:
-        from pprint import pprint
-
-        pprint(locals())
-        getLogger(__name__).error("E10 放送開始時刻算出エラー")
-        startCandidate = datetime.combine(tomorrow, datetime_time(hour=10, tzinfo=JST))
-    return startCandidate.astimezone(timezone.utc)
+    start_utc, _ = getNextReservationSlot(now=now, include_lead_time=(now is None))
+    return start_utc
 
 
 def reserveLiveToGetOverMaintenance(
     liveDict: Dict[Any, Any], defaultStartTime: datetime, session: Session
 ):
-    endTime = getStartTimeOfNextLive(defaultStartTime)
-    currentDurationObject = endTime - defaultStartTime
-    currentDuration = currentDurationObject.seconds // 60
-    print(currentDuration)
-    if currentDuration == 0:
+    step_minutes = max(5, _get_conf_int("RESERVE_MAINTENANCE_STEP_MINUTES", 30))
+    max_hours = max(1, _get_conf_int("RESERVE_MAINTENANCE_MAX_HOURS", 24))
+
+    endTime = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
+    currentDuration = int((endTime - defaultStartTime).total_seconds()) // 60
+    if currentDuration <= 0:
         getLogger(__name__).warning("W21 枠予約アボート")
     else:
         while currentDuration > 0:
-            resp = takeReservation(liveDict, defaultStartTime, currentDuration, session)
+            resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
             if resp.status_code == 201:
                 break
-            currentDuration -= 30
-            print(defaultStartTime.isoformat(), currentDuration, sep=" /// ")
-            print(resp.text)
+            currentDuration -= step_minutes
+            getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
         else:
             getLogger(__name__).error("E20 枠予約失敗")
 
-    currentStartTime: datetime = defaultStartTime + timedelta(currentDuration)
-    for _ in range(24 * 60 // 30):
-        # NOTE : 24時間後でも取れない場合はアボート
-        endTime = getStartTimeOfNextLive(currentStartTime)
-        liveDurationObject = endTime - currentStartTime
-        liveDuration = liveDurationObject.seconds // 60
-        resp = takeReservation(liveDict, currentStartTime, liveDuration, session)
+    currentStartTime: datetime = defaultStartTime + timedelta(minutes=max(step_minutes, currentDuration))
+    max_attempts = max(1, (max_hours * 60) // step_minutes)
+    for _ in range(max_attempts):
+        endTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
+        liveDuration = int((endTime - currentStartTime).total_seconds()) // 60
+        if liveDuration <= 0:
+            currentStartTime += timedelta(minutes=step_minutes)
+            continue
+        resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
         if resp.status_code == 201:
             break
-        currentStartTime += timedelta(minutes=30)
-        print(endTime, liveDuration, sep=" /// ")
-        print(resp.text)
+        currentStartTime += timedelta(minutes=step_minutes)
+        getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
     else:
         getLogger(__name__).error("E21 枠予約失敗")
 
@@ -301,11 +389,14 @@ def reserveLive(
     title: str, communityId: str, tags: List[str], session: Session
 ) -> None:
     liveDict = generateLiveDict(title, communityId, tags)
-    startTime = getStartTimeOfNextLive()
-    # Default reservation duration: 12 hours (720 minutes)
-    duration: int = config("DURATION_OVERWRITE", default=720, cast=int)
+    startTime, duration = getNextReservationSlot()
+    getLogger(__name__).info(
+        "次枠予約を実行します: start=%s (UTC), duration=%d分",
+        startTime.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        duration,
+    )
 
-    response = takeReservation(liveDict, startTime, duration, session)
+    response = takeReservation(dict(liveDict), startTime, duration, session)
     responseJson: dict = response.json()
     responseMeta: dict = responseJson.get("meta", {})
     if responseMeta.get("status", 0) not in [201, 400]:
