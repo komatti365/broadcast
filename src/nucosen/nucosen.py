@@ -607,6 +607,7 @@ def run():
 
         comment_request_stop = None
         pending_reservation_notifications = []
+        quoted_video_count = 0
         while True:
             is_fresh_frame = False
             logger.debug("現枠・次枠の確保開始")
@@ -1146,6 +1147,19 @@ def run():
                 # ----------------------------------
 
                 quote.once(currentLiveId, nextVideoId, session)
+                quoted_video_count += 1
+                if quoted_video_count % 5 == 0:
+                    try:
+                        live.showMessage(
+                            currentLiveId,
+                            "リクエストは、sm/nmから始まる動画ID（例: sm123）をコメントに投稿しても可能です。",
+                            session,
+                        )
+                    except Exception as err:
+                        logger.warning(
+                            "リクエスト方法の運営コメント送信に失敗しました: %s",
+                            err,
+                        )
 
                 if config_bool("DISCORD_ON_VIDEOINFO", default=False):
                     webhook = config("DISCORD_VIDEOINFO_WEBHOOK", default="") or config("LOGGING_DISCORD_WEBHOOK", default="")
