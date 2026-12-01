@@ -27,11 +27,12 @@ from logging import getLogger
 from os import getcwd
 from pathlib import Path
 from traceback import format_exc
+from xml.etree.ElementTree import ParseError
 
 import requests
 from decouple import AutoConfig
 
-from nucosen import clock, db, live, personality, quote, sessionCookie
+from nucosen import clock, comment_listener, db, live, personality, quote, sessionCookie
 
 
 def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, config):
@@ -602,6 +603,7 @@ def run():
             logger.info("放送の準備が整いました: {0}".format(currentLiveId))
             
             is_first_video = (currentQuote is None) and is_fresh_frame
+        comment_request_stop = None
             is_fresh_frame = False
             while True:
 
@@ -625,63 +627,35 @@ def run():
                                 if not db_requests:
                                     db_requests = None
                             if db_requests is not None:
-                                winners = personality.choiceFromRequests(db_requests, 5)
-                                if winners is None:
-                                    logger.error("E40 抽選アボート {0}".format(db_requests))
-                                    category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
-                                    genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
-                                    req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
-                                    ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
+                                enqueue_tag_matched_requests(db_requests)
+
+                            nextVideoId = database.dequeue()
+                            is_requested = database.wasLastDequeuedRequest()
+                            if nextVideoId is None:
+                                logger.debug("キューが空なので補充を行います")
+                                request_ids = database.getAndResetRequests()
+                                if request_ids is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
                                     with cooldown_lock:
                                         history_copy = list(cooldownHistory)
-                                    selection, _ = personality.randomSelection(
-                                        config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
-                                    nextVideoId = selection
-                                else:
-                                    selection = winners.pop()
-                                    database.enqueueByListAsync(winners)
-                                    is_requested = True
-                                    nextVideoId = selection
-                            else:
-                                nextVideoId = database.dequeue()
-                                if nextVideoId is None:
-                                    logger.debug("キューが空なので補充を行います")
-                                    request_ids = database.getAndResetRequests()
-                                    if request_ids is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
-                                        with cooldown_lock:
-                                            history_copy = list(cooldownHistory)
-                                        cooldown_set = set(history_copy)
-                                        request_ids = [req for req in request_ids if req not in cooldown_set]
-                                        if not request_ids:
-                                            request_ids = None
-                                    if request_ids is not None:
-                                        winners = personality.choiceFromRequests(request_ids, 5)
-                                        if winners is None:
-                                            logger.error("E40 抽選アボート {0}".format(request_ids))
-                                            category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
-                                            genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
-                                            req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
-                                            ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
-                                            with cooldown_lock:
-                                                history_copy = list(cooldownHistory)
-                                            selection, _ = personality.randomSelection(
-                                                config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
-                                            nextVideoId = selection
-                                        else:
-                                            selection = winners.pop()
-                                            database.enqueueByListAsync(winners)
-                                            is_requested = True
-                                            nextVideoId = selection
-                                    else:
-                                        category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
-                                        genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
-                                        req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
-                                        ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
-                                        with cooldown_lock:
-                                            history_copy = list(cooldownHistory)
-                                        selection, _ = personality.randomSelection(
-                                            config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
-                                        nextVideoId = selection
+                                    cooldown_set = set(history_copy)
+                                    request_ids = [req for req in request_ids if req not in cooldown_set]
+                                    if not request_ids:
+                                        request_ids = None
+                                if request_ids is not None:
+                                    enqueue_tag_matched_requests(request_ids)
+                                    nextVideoId = database.dequeue()
+                                    is_requested = database.wasLastDequeuedRequest()
+
+                            if nextVideoId is None:
+                                category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
+                                genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
+                                req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
+                                ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
+                                with cooldown_lock:
+                                    history_copy = list(cooldownHistory)
+                                selection, _ = personality.randomSelection(
+                                    config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
+                                nextVideoId = selection
                     except Exception as err:
                         logger.warning("動画の取得または緊急補充に失敗しました: %s", err)
                         nextVideoId = None
@@ -698,6 +672,8 @@ def run():
                         # 2. オープニング動画もない場合は、キュー補充を待機
                         now = datetime.now()
                         if (now - last_wait_comment_time).total_seconds() >= 60:
+            if currentLiveId is None:
+                raise RuntimeError("V10 現枠IDを取得できません")
                             wait_msg = "【お知らせ】現在リクエスト動画の補充を待機しています... (リクエスト歓迎！)"
                             try:
                                 live.showMessage(currentLiveId, wait_msg, session)
@@ -707,6 +683,115 @@ def run():
 
                         logger.info("再生可能な動画がないため、10秒間待機します...")
                         clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=10))
+
+            def send_request_reply(live_id: str, comment_no: int, message: str) -> None:
+                live.showMessage(live_id, f">>{comment_no} {message}", session)
+
+            def validate_comment_request(video_id: str) -> str | None:
+                request_tags = [
+                    tag.strip()
+                    for tag in config("REQTAGS", "").split(",")
+                    if tag.strip()
+                ]
+                request_tags_exact = [
+                    tag.strip()
+                    for tag in config("REQTAGS_EXACT", "").split(",")
+                    if tag.strip()
+                ]
+                if not request_tags and not request_tags_exact:
+                    return None
+
+                try:
+                    video_tags = quote.getThumbInfo(video_id).get("tags", [])
+                except (
+                    requests.RequestException,
+                    ValueError,
+                    ParseError,
+                ) as err:
+                    logger.warning(
+                        "コメントリクエスト動画の必須タグを確認できません: %s (%s)",
+                        video_id,
+                        err,
+                    )
+                    return "必須タグを確認できなかったため、リクエストを受け付けられません"
+
+                if not personality.matchesRequestTags(
+                    video_tags, request_tags, request_tags_exact
+                ):
+                    logger.info(
+                        "コメントリクエストを必須タグ条件により受付時に拒否しました: %s",
+                        video_id,
+                    )
+                    return "リクエスト対象のタグが含まれていません"
+                return None
+
+            def enqueue_tag_matched_requests(request_ids: list[str]) -> None:
+                request_tags = [
+                    tag.strip()
+                    for tag in config("REQTAGS", "").split(",")
+                    if tag.strip()
+                ]
+                request_tags_exact = [
+                    tag.strip()
+                    for tag in config("REQTAGS_EXACT", "").split(",")
+                    if tag.strip()
+                ]
+                tag_lookup_errors: dict[str, Exception] = {}
+
+                def get_video_tags(video_id: str) -> list[str]:
+                    try:
+                        return quote.getThumbInfo(video_id).get("tags", [])
+                    except (
+                        requests.RequestException,
+                        ValueError,
+                        ParseError,
+                    ) as err:
+                        tag_lookup_errors[video_id] = err
+                        return []
+
+                matched_request_ids, rejected_request_ids = (
+                    personality.filterRequestVideos(
+                        request_ids,
+                        request_tags,
+                        request_tags_exact,
+                        get_video_tags,
+                    )
+                )
+                for video_id in rejected_request_ids:
+                    logger.info(
+                        "リクエストを必須タグ条件でキュー登録前に除外しました: %s",
+                        video_id,
+                    )
+                    tag_lookup_error = tag_lookup_errors.get(video_id)
+                    if tag_lookup_error is not None:
+                        logger.warning(
+                            "リクエスト動画の必須タグを確認できず、キュー登録を見送りました: %s (%s)",
+                            video_id,
+                            tag_lookup_error,
+                        )
+                    comment_requests = database.popCommentRequestNumbers(video_id)
+                    comment_listener.reply_to_requests(
+                        comment_requests,
+                        send_request_reply,
+                        (
+                            "タグを確認できなかったため、今回は再生できませんでした"
+                            if tag_lookup_error is not None
+                            else "リクエスト対象のタグが含まれていません"
+                        ),
+                    )
+
+                if matched_request_ids:
+                    database.priorityEnqueueByList(matched_request_ids)
+
+            if comment_request_stop is not None:
+                comment_request_stop.set()
+            comment_request_stop, _ = comment_listener.start_comment_listener(
+                currentLiveId,
+                session,
+                database,
+                send_request_reply,
+                validate_comment_request,
+            )
                             
                 videoDetail = None
                 logger.info("引用を開始します: {0}".format(nextVideoId))
@@ -720,10 +805,11 @@ def run():
                         reject_msg_nico = "リクエスト動画({0})は引用不可のためスキップしました。".format(nextVideoId)
                         reject_msg_discord = "⚠️ リクエストスキップ: 動画 `{0}` は引用不許可またはNGタグが含まれているためスキップされました。".format(nextVideoId)
 
-                        try:
-                            live.showMessage(currentLiveId, reject_msg_nico, session)
-                        except Exception as err:
-                            logger.warning("スキップ通知のニコ生コメント送信に失敗しました: %s", err)
+                        if not comment_requests:
+                            try:
+                                live.showMessage(currentLiveId, reject_msg_nico, session)
+                            except Exception as err:
+                                logger.warning("スキップ通知のニコ生コメント送信に失敗しました: %s", err)
 
                         webhook = config("DISCORD_VIDEOINFO_WEBHOOK", default="") or config("LOGGING_DISCORD_WEBHOOK", default="")
                         if webhook:
@@ -816,6 +902,62 @@ def run():
                             last_started_slot = (active_slot_key, active_slot_idx)
 
                             # 先にフラグをアクティブにし、Preloaderによる自動補充を一時停止する（レースコンディション回避）
+                if (
+                    is_requested
+                    and not database.wasLastDequeuedRequestTagsValidated()
+                ):
+                    request_tags = [
+                        tag.strip()
+                        for tag in config("REQTAGS", "").split(",")
+                        if tag.strip()
+                    ]
+                    request_tags_exact = [
+                        tag.strip()
+                        for tag in config("REQTAGS_EXACT", "").split(",")
+                        if tag.strip()
+                    ]
+                    if request_tags or request_tags_exact:
+                        try:
+                            videoDetail = quote.getThumbInfo(nextVideoId)
+                        except (
+                            requests.RequestException,
+                            ValueError,
+                            ParseError,
+                        ) as err:
+                            logger.warning(
+                                "リクエスト動画の必須タグを確認できません: %s (%s)",
+                                nextVideoId,
+                                err,
+                            )
+                            comment_requests = database.popCommentRequestNumbers(
+                                nextVideoId
+                            )
+                            comment_listener.reply_to_requests(
+                                comment_requests,
+                                send_request_reply,
+                                "タグを確認できなかったため、今回は再生できませんでした",
+                            )
+                            continue
+
+                        if not personality.matchesRequestTags(
+                            videoDetail.get("tags", []),
+                            request_tags,
+                            request_tags_exact,
+                        ):
+                            logger.info(
+                                "リクエストを必須タグ条件で除外しました: %s",
+                                nextVideoId,
+                            )
+                            comment_requests = database.popCommentRequestNumbers(
+                                nextVideoId
+                            )
+                            comment_listener.reply_to_requests(
+                                comment_requests,
+                                send_request_reply,
+                                "リクエスト対象のタグが含まれていません",
+                            )
+                            continue
+
                             database.publish_settings({"PICKUP_MODE_ACTIVE": "True"})
                             os.environ["PICKUP_MODE_ACTIVE"] = "True"
                             pickup_active = True
@@ -823,6 +965,11 @@ def run():
                             # 運営コメントで通知
                             start_msg = "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
                             live.showMessage(currentLiveId, start_msg, session)
+                    comment_requests = database.popCommentRequestNumbers(nextVideoId)
+                    comment_listener.reply_to_unquotable_requests(
+                        comment_requests, send_request_reply
+                    )
+
 
                             # 現在のキューを退避し、新着ピックアップと入れ替え
                             database.backupCurrentQueue()
@@ -840,6 +987,7 @@ def run():
                                     logger.critical("ロールバック中のキュー復元に失敗しました: %s", restore_err)
                             else:
                                 logger.info("バックアップが未作成のため、ロールバックでのキュー復元はスキップします。")
+                database.popCommentRequestNumbers(nextVideoId)
                             
                             # フラグを False に戻す
                             try:
@@ -990,3 +1138,8 @@ def run():
         t = format_exc()
         logger.critical("例外がキャッチされませんでした\n```\n{0}\n```".format(t))
         sys.exit(0)
+            if comment_request_stop is not None:
+                comment_request_stop.set()
+                comment_request_stop = None
+        if "comment_request_stop" in locals() and comment_request_stop is not None:
+            comment_request_stop.set()

@@ -20,7 +20,7 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 from logging import getLogger
 from random import choice, randint, shuffle, uniform
 from time import sleep
-from typing import List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from requests import get
 from requests.exceptions import ConnectionError as ConnError
@@ -82,6 +82,54 @@ def choiceFromRequests(requests: List[str], choicesNum: int) -> Optional[List[st
         if len(winner) >= choicesNum:
             break
     return winner if len(winner) else None
+
+
+def matchesRequestTags(
+    videoTags: Iterable[str],
+    tags: List[str],
+    exactTags: List[str],
+) -> bool:
+    required_tags = [tag.strip() for tag in tags if tag and tag.strip()]
+    exact_required_tags = [
+        tag.strip() for tag in exactTags if tag and tag.strip()
+    ]
+    if not required_tags and not exact_required_tags:
+        return True
+
+    video_tags = [
+        tag.strip()
+        for tag in videoTags
+        if isinstance(tag, str) and tag.strip()
+    ]
+    return any(
+        required_tag in video_tag
+        for required_tag in required_tags
+        for video_tag in video_tags
+    ) or any(
+        required_tag == video_tag
+        for required_tag in exact_required_tags
+        for video_tag in video_tags
+    )
+
+
+def filterRequestVideos(
+    requestVideoIds: Iterable[str],
+    tags: List[str],
+    exactTags: List[str],
+    getVideoTags: Callable[[str], Iterable[str]],
+) -> Tuple[List[str], List[str]]:
+    unique_ids = list(dict.fromkeys(requestVideoIds))
+    if not any(tag and tag.strip() for tag in tags + exactTags):
+        return unique_ids, []
+
+    matched_ids = []
+    rejected_ids = []
+    for video_id in unique_ids:
+        if matchesRequestTags(getVideoTags(video_id), tags, exactTags):
+            matched_ids.append(video_id)
+        else:
+            rejected_ids.append(video_id)
+    return matched_ids, rejected_ids
 
 
 @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".randomSelection"))

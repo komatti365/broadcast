@@ -24,6 +24,7 @@ import os
 import sys
 import time
 
+from threading import Lock
 from requests import get, post, put
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
@@ -203,17 +204,17 @@ _last_message_time = 0.0
 )
 def showMessage(liveId: str, msg: str, session: Session, *, permanent: bool = False):
     global _last_message_time
-    now = time.monotonic()
-    if _last_message_time > 0:
-        elapsed = now - _last_message_time
-        if elapsed < 3.0:
-            time.sleep(3.0 - elapsed)
-
     url = "https://live2.nicovideo.jp/watch/{0}/operator_comment".format(liveId)
     payload = {"text": msg, "isPermanent": permanent}
     header = {"User-Agent": UserAgent}
-    resp = put(url, json=payload, headers=header, cookies=session.cookie, timeout=10)
-    _last_message_time = time.monotonic()
+    with _operator_comment_lock:
+        now = time.monotonic()
+        if _last_message_time > 0:
+            elapsed = now - _last_message_time
+            if elapsed < 3.0:
+                time.sleep(3.0 - elapsed)
+        resp = put(url, json=payload, headers=header, cookies=session.cookie, timeout=10)
+        _last_message_time = time.monotonic()
 
     if resp.status_code == 400:
         try:
@@ -297,6 +298,7 @@ def generateLiveDict(category: str, communityId: str, tags: List[str]):
         "isAutoCommentFilterEnabled": False,
         "maxQuality": _get_conf("RESERVE_MAX_QUALITY", default="6Mbps720p") or "6Mbps720p",
         "rightsItems": [],
+_operator_comment_lock = Lock()
         "isCppLinkable": False,
         "isCppAutoRegistration": False
     }

@@ -21,14 +21,16 @@ import random
 from logging import getLogger
 from os import getcwd
 from re import match
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 from decouple import AutoConfig
 from requests import delete, get, patch, post
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
+from requests.exceptions import Timeout as RequestTimeout
 from retry import retry
 
 NetworkErrors = (HTTPError, ConnError)
@@ -88,10 +90,16 @@ class RestDbIo(object):
         self.__pickupQueueUrl = str(pickupQueueUrl)
         self.__backupQueueUrl = str(backupQueueUrl)
         self.__header = header
+        self.__commentRequestNumbers: Dict[str, List[Tuple[str, int]]] = {}
+        self.__commentRequestNumbersLock = Lock()
+        self.__lastDequeuedWasRequest = False
+        self.__lastDequeuedRequestTagsValidated = False
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="db_async")
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".dequeue"))
     def dequeue(self) -> str | None:
+        self.__lastDequeuedWasRequest = False
+        self.__lastDequeuedRequestTagsValidated = False
         # キャッシュ競合を防ぐため、常にDBから最優先レコードを1件だけ取得してデキュー
         # priority: -1 (True優先の降順), _id: 1 (古い順の昇順)
         query = '?q={}&h={"$orderby": {"priority": -1, "_id": 1}}&max=1'
@@ -102,8 +110,18 @@ class RestDbIo(object):
         if not queues:
             return None
         result = queues[0]
+        self.__lastDequeuedWasRequest = bool(result.get("isRequest", False))
+        self.__lastDequeuedRequestTagsValidated = bool(
+            result.get("tagsValidated", False)
+        )
         self.__deleteQueueItem(result["_id"])
         return result["videoId"]
+
+    def wasLastDequeuedRequest(self) -> bool:
+        return self.__lastDequeuedWasRequest
+
+    def wasLastDequeuedRequestTagsValidated(self) -> bool:
+        return self.__lastDequeuedRequestTagsValidated
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".getQueueVideoIds"))
     def getQueueVideoIds(self) -> set[str]:
@@ -195,6 +213,43 @@ class RestDbIo(object):
         resp = post(self.__queueUrl, json=payload, headers=self.__header)
         resp.raise_for_status()
 
+    @retry(
+        NetworkErrors,
+        tries=5,
+        delay=1,
+        backoff=2,
+        logger=getLogger(__name__ + ".priorityEnqueueByList"),
+    )
+    def priorityEnqueueByList(self, items: Iterable[str]) -> List[str]:
+        payload = []
+        enqueued_items = []
+        seen_items = set()
+
+        for item in items:
+            if item in seen_items:
+                continue
+            seen_items.add(item)
+            if not match("^[a-z][a-z][0-9]+$", item):
+                getLogger(__name__).error("E01 優先エンキューのアボート {0}".format(item))
+                continue
+
+            payload.append(
+                {
+                    "videoId": item,
+                    "priority": True,
+                    "isRequest": True,
+                    "tagsValidated": True,
+                }
+            )
+            enqueued_items.append(item)
+
+        if not payload:
+            return []
+
+        resp = post(self.__queueUrl, json=payload, headers=self.__header)
+        resp.raise_for_status()
+        return enqueued_items
+
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".priorityEnqueue"))
     def priorityEnqueue(self, item: str):
         if not match("^[a-z][a-z][0-9]+$", item):
@@ -222,18 +277,61 @@ class RestDbIo(object):
 
     @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".getAndResetRequests"))
     def getAndResetRequests(self) -> Optional[List[str]]:
-        resp = get(self.__requestUrl, headers=self.__header)
+        query = '?h={"$orderby":{"_id":1}}'
+        resp = get(self.__requestUrl + query, headers=self.__header)
         resp.raise_for_status()
-        results: List[Dict[str, str]] = resp.json()
+        results: List[Dict[str, Any]] = resp.json()
         if len(results) < 1:
             return None
         deletionIds = []
         requestVideoIds = []
+        commentNumbersByVideo: Dict[str, List[Tuple[str, int]]] = {}
         for result in results:
             deletionIds.append(result["_id"])
-            requestVideoIds.append(result["videoId"])
+            video_id = result["videoId"]
+            requestVideoIds.append(video_id)
+            try:
+                comment_no = int(result.get("commentNo", 0))
+            except (TypeError, ValueError):
+                comment_no = 0
+            live_id = result.get("liveId")
+            if comment_no > 0 and isinstance(live_id, str) and live_id:
+                commentNumbersByVideo.setdefault(video_id, []).append(
+                    (live_id, comment_no)
+                )
         self.__deleteRequestItems(deletionIds)
+        with self.__commentRequestNumbersLock:
+            for video_id, comment_numbers in commentNumbersByVideo.items():
+                self.__commentRequestNumbers.setdefault(video_id, []).extend(
+                    comment_numbers
+                )
         return requestVideoIds
+
+    def popCommentRequestNumbers(self, item: str) -> List[Tuple[str, int]]:
+        with self.__commentRequestNumbersLock:
+            return self.__commentRequestNumbers.pop(item, [])
+
+    @retry(
+        NetworkErrors + (RequestTimeout,),
+        tries=5,
+        delay=1,
+        backoff=2,
+        logger=getLogger(__name__ + ".submitCommentRequest"),
+    )
+    def submitCommentRequest(self, item: str, comment_no: int, live_id: str):
+        if not match("^(sm|nm)[0-9]+$", item):
+            raise ValueError("無効なコメントリクエスト動画IDです: {0}".format(item))
+        payload: Dict[str, Any] = {"videoId": item}
+        if comment_no > 0:
+            payload["commentNo"] = comment_no
+            payload["liveId"] = live_id
+        resp = post(
+            self.__requestUrl,
+            json=payload,
+            headers=self.__header,
+            timeout=10,
+        )
+        resp.raise_for_status()
 
     @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".__deleteRequestItems"))
     def __deleteRequestItems(self, items: List[str]):
