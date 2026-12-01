@@ -291,7 +291,10 @@ def start_settings_reloader(database, settings_keys, config, logger):
                         old_val = os.environ.get(key, "")
                         if old_val != value:
                             os.environ[key] = value
-                            updated_keys.append(f"{key}: {old_val} -> {value}")
+                            if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS"):
+                                updated_keys.append(f"{key}: updated")
+                            else:
+                                updated_keys.append(f"{key}: {old_val} -> {value}")
                 if updated_keys:
                     update_msg = "DB設定が更新され、環境変数に反映されました:\n" + "\n".join(updated_keys)
                     reloader_logger.info(update_msg)
@@ -310,6 +313,106 @@ def start_settings_reloader(database, settings_keys, config, logger):
     t = threading.Thread(target=reloader_loop, name="SettingsReloader", daemon=True)
     t.start()
     return t
+
+
+def _notify_reserved_slots(current_id, reserved_slots, session, logger):
+    for start_time, duration in reserved_slots:
+        message = (
+            "放送枠を予約しました: "
+            f"{start_time.strftime('%Y-%m-%d %H:%M UTC')} "
+            f"(放送時間 {duration}分)"
+        )
+        try:
+            live.showMessage(current_id, message, session)
+        except live.NetworkErrors + (RuntimeError, ValueError) as err:
+            logger.error("予約完了後の運営コメント通知に失敗しました: %s", err)
+
+
+def start_reservation_monitor(session, config, config_bool, logger):
+    """Reserve the next slot ten minutes before the current live ends."""
+    def monitor_loop():
+        monitor_logger = getLogger(__name__ + ".reservation_monitor")
+        monitor_logger.info("次枠予約監視スレッドを開始しました (確認間隔: 15秒)")
+        reserved_for_current = None
+        last_mismatch = None
+
+        while True:
+            try:
+                if not config_bool("NUCOSEN_AUTO_RESERVE", default=True):
+                    reserved_for_current = None
+                    last_mismatch = None
+                    time.sleep(15)
+                    continue
+
+                current_id, next_id = live.getLives(session)
+                now = datetime.now(timezone.utc)
+                if current_id is None:
+                    reserved_for_current = None
+                    last_mismatch = None
+                    time.sleep(15)
+                    continue
+
+                if next_id is not None:
+                    reserved_for_current = None
+                    try:
+                        expected_start, _ = live.getNextReservationSlot(
+                            now=now, include_lead_time=False
+                        )
+                    except live.NoReservationSlotError:
+                        expected_start = None
+                    actual_start = live.getStartTime(next_id, session)
+                    if actual_start != expected_start:
+                        mismatch = (current_id, next_id, expected_start, actual_start)
+                        if mismatch != last_mismatch:
+                            expected_text = (
+                                expected_start.strftime("%Y-%m-%d %H:%M UTC")
+                                if expected_start is not None
+                                else "予定なし"
+                            )
+                            actual_text = actual_start.strftime("%Y-%m-%d %H:%M UTC")
+                            message = (
+                                "スケジュールと予約済み次枠が異なります。"
+                                f"予定: {expected_text} / 予約済み: {actual_text}。"
+                                "配信サイト側で手動取消し・変更してください。"
+                            )
+                            try:
+                                live.showMessage(current_id, message, session)
+                            except live.NetworkErrors + (RuntimeError, ValueError) as err:
+                                monitor_logger.error(
+                                    "次枠の不一致通知に失敗しました: %s", err
+                                )
+                            last_mismatch = mismatch
+                    else:
+                        last_mismatch = None
+                    time.sleep(15)
+                    continue
+
+                last_mismatch = None
+                if reserved_for_current == current_id:
+                    time.sleep(15)
+                    continue
+
+                current_end = live.getEndTime(current_id, session)
+                if live.shouldReserveNextLive(current_end, now):
+                    reserved_slots = live.reserveLive(
+                        title=config("LIVE_TITLE"),
+                        communityId=config("COMMUNITY"),
+                        tags=config("TAGS").split(","),
+                        session=session,
+                    )
+                    if reserved_slots:
+                        reserved_for_current = current_id
+                        _notify_reserved_slots(
+                            current_id, reserved_slots, session, monitor_logger
+                        )
+                time.sleep(15)
+            except live.NetworkErrors + (ValueError, RuntimeError) as err:
+                monitor_logger.error("次枠予約監視でエラーが発生しました: %s", err)
+                time.sleep(15)
+
+    thread = threading.Thread(target=monitor_loop, name="ReservationMonitor", daemon=True)
+    thread.start()
+    return thread
 
 
 def run():
@@ -334,6 +437,7 @@ def run():
             "QUOTE_LAYOUT",
             "NICO_REQUEST_DELAY", "NUCOSEN_AUTO_RESERVE",
             "RESERVE_SLOTS", "RESERVE_WEEKDAYS", "RESERVE_TIMEZONE_OFFSET",
+            "RESERVE_CALENDAR", "RESERVE_BLACKOUTS",
             "RESERVE_MIN_LEAD_MINUTES", "RESERVE_MAINTENANCE_STEP_MINUTES",
             "RESERVE_MAINTENANCE_MAX_HOURS", "RESERVE_MAX_QUALITY",
             "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
@@ -499,6 +603,10 @@ def run():
         # バックグラウンドでDB設定の定期更新スレッドを起動
         start_settings_reloader(database, settings_keys, config, logger)
 
+        start_reservation_monitor(session, config, config_bool, logger)
+
+        comment_request_stop = None
+        pending_reservation_notifications = []
         while True:
             is_fresh_frame = False
             logger.debug("現枠・次枠の確保開始")
@@ -507,13 +615,18 @@ def run():
                 if liveIDs[1] is None:
                     logger.warning("W0L 枠未検出")
                     if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
-                        live.reserveLive(
+                        logger.info("現枠・次枠がないため、初回枠を確保します。")
+                        pending_reservation_notifications.extend(live.reserveLive(
                             title=config("LIVE_TITLE"),
                             communityId=config("COMMUNITY"),
                             tags=config("TAGS").split(","),
                             session=session
-                        )
+                        ))
                         liveIDs = live.getLives(session)
+                        if liveIDs[0] is None and liveIDs[1] is None:
+                            logger.warning("予約枠を確認できません。60秒後に再確認します。")
+                            clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                            continue
                     else:
                         logger.info(
                             "自動枠取りは無効です。現在および次の枠が存在しないため、60秒後に再試行します。"
@@ -535,13 +648,7 @@ def run():
                         clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=10))
             elif liveIDs[1] is None:
                 if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
-                    live.reserveLive(
-                        title=config("LIVE_TITLE"),
-                        communityId=config("COMMUNITY"),
-                        tags=config("TAGS").split(","),
-                        session=session
-                    )
-                    liveIDs = live.getLives(session)
+                    logger.info("次枠予約は現在枠終了10分前の監視スレッドが実行します。")
                 else:
                     logger.info("自動枠取りは無効です。次枠の予約はスキップします。")
 
@@ -567,14 +674,7 @@ def run():
                     else:
                         nextLiveBegin = live.getStartTime(liveIDs[1], session)
                         clock.waitUntil(currentLiveEnd)
-                        if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
-                            live.reserveLive(
-                                title=config("LIVE_TITLE"),
-                                communityId=config("COMMUNITY"),
-                                tags=config("TAGS").split(","),
-                                session=session
-                            )
-                        else:
+                        if not config_bool("NUCOSEN_AUTO_RESERVE", default=True):
                             logger.info(
                                 "自動枠取りは無効です。次枠は手動で予約してください。"
                             )
@@ -600,89 +700,17 @@ def run():
                     clock.waitUntil(maintenanceEnd)
 
             currentLiveId = liveIDs[0]
-            logger.info("放送の準備が整いました: {0}".format(currentLiveId))
-            
-            is_first_video = (currentQuote is None) and is_fresh_frame
-        comment_request_stop = None
-            is_fresh_frame = False
-            while True:
-
-                nextVideoId = None
-                is_requested = False
-                is_opening = is_first_video
-
-                # 動画が決定するまで繰り返すセーフティループ
-                last_wait_comment_time = datetime.min
-                while nextVideoId is None:
-                    try:
-                        if is_first_video and config("OPENING_VIDEO_ID"):
-                            nextVideoId = config("OPENING_VIDEO_ID")
-                        else:
-                            db_requests = database.getAndResetRequests()
-                            if db_requests is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
-                                with cooldown_lock:
-                                    history_copy = list(cooldownHistory)
-                                cooldown_set = set(history_copy)
-                                db_requests = [req for req in db_requests if req not in cooldown_set]
-                                if not db_requests:
-                                    db_requests = None
-                            if db_requests is not None:
-                                enqueue_tag_matched_requests(db_requests)
-
-                            nextVideoId = database.dequeue()
-                            is_requested = database.wasLastDequeuedRequest()
-                            if nextVideoId is None:
-                                logger.debug("キューが空なので補充を行います")
-                                request_ids = database.getAndResetRequests()
-                                if request_ids is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
-                                    with cooldown_lock:
-                                        history_copy = list(cooldownHistory)
-                                    cooldown_set = set(history_copy)
-                                    request_ids = [req for req in request_ids if req not in cooldown_set]
-                                    if not request_ids:
-                                        request_ids = None
-                                if request_ids is not None:
-                                    enqueue_tag_matched_requests(request_ids)
-                                    nextVideoId = database.dequeue()
-                                    is_requested = database.wasLastDequeuedRequest()
-
-                            if nextVideoId is None:
-                                category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
-                                genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
-                                req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
-                                ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
-                                with cooldown_lock:
-                                    history_copy = list(cooldownHistory)
-                                selection, _ = personality.randomSelection(
-                                    config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
-                                nextVideoId = selection
-                    except Exception as err:
-                        logger.warning("動画の取得または緊急補充に失敗しました: %s", err)
-                        nextVideoId = None
-
-                    # それでも動画が見つからない（空）場合のセーフティ
-                    if nextVideoId is None:
-                        # 1. オープニング動画が設定されていれば、時間稼ぎとして引用
-                        opening_video = config("OPENING_VIDEO_ID")
-                        if opening_video:
-                            logger.info("キューが空のため、時間稼ぎとしてオープニング動画 (%s) を再生します", opening_video)
-                            nextVideoId = opening_video
-                            break
-
-                        # 2. オープニング動画もない場合は、キュー補充を待機
-                        now = datetime.now()
-                        if (now - last_wait_comment_time).total_seconds() >= 60:
             if currentLiveId is None:
                 raise RuntimeError("V10 現枠IDを取得できません")
-                            wait_msg = "【お知らせ】現在リクエスト動画の補充を待機しています... (リクエスト歓迎！)"
-                            try:
-                                live.showMessage(currentLiveId, wait_msg, session)
-                            except Exception as e:
-                                logger.warning("待機メッセージのコメント送信に失敗しました: %s", e)
-                            last_wait_comment_time = now
-
-                        logger.info("再生可能な動画がないため、10秒間待機します...")
-                        clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=10))
+            if pending_reservation_notifications:
+                _notify_reserved_slots(
+                    currentLiveId,
+                    pending_reservation_notifications,
+                    session,
+                    logger,
+                )
+                pending_reservation_notifications.clear()
+            logger.info("放送の準備が整いました: {0}".format(currentLiveId))
 
             def send_request_reply(live_id: str, comment_no: int, message: str) -> None:
                 live.showMessage(live_id, f">>{comment_no} {message}", session)
@@ -792,14 +820,154 @@ def run():
                 send_request_reply,
                 validate_comment_request,
             )
+
+            is_first_video = (currentQuote is None) and is_fresh_frame
+            is_fresh_frame = False
+            while True:
+
+                nextVideoId = None
+                is_requested = False
+                is_opening = is_first_video
+
+                # 動画が決定するまで繰り返すセーフティループ
+                last_wait_comment_time = datetime.min
+                while nextVideoId is None:
+                    try:
+                        if is_first_video and config("OPENING_VIDEO_ID"):
+                            nextVideoId = config("OPENING_VIDEO_ID")
+                        else:
+                            db_requests = database.getAndResetRequests()
+                            if db_requests is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
+                                with cooldown_lock:
+                                    history_copy = list(cooldownHistory)
+                                cooldown_set = set(history_copy)
+                                db_requests = [req for req in db_requests if req not in cooldown_set]
+                                if not db_requests:
+                                    db_requests = None
+                            if db_requests is not None:
+                                enqueue_tag_matched_requests(db_requests)
+
+                            nextVideoId = database.dequeue()
+                            is_requested = database.wasLastDequeuedRequest()
+                            if nextVideoId is None:
+                                logger.debug("キューが空なので補充を行います")
+                                request_ids = database.getAndResetRequests()
+                                if request_ids is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
+                                    with cooldown_lock:
+                                        history_copy = list(cooldownHistory)
+                                    cooldown_set = set(history_copy)
+                                    request_ids = [req for req in request_ids if req not in cooldown_set]
+                                    if not request_ids:
+                                        request_ids = None
+                                if request_ids is not None:
+                                    enqueue_tag_matched_requests(request_ids)
+                                    nextVideoId = database.dequeue()
+                                    is_requested = database.wasLastDequeuedRequest()
+
+                            if nextVideoId is None:
+                                category_tags_list = [c.strip() for c in config("CATEGORY_TAGS", "").split(",") if c.strip()]
+                                genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
+                                req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
+                                ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
+                                with cooldown_lock:
+                                    history_copy = list(cooldownHistory)
+                                selection, _ = personality.randomSelection(
+                                    config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
+                                nextVideoId = selection
+                    except Exception as err:
+                        logger.warning("動画の取得または緊急補充に失敗しました: %s", err)
+                        nextVideoId = None
+
+                    # それでも動画が見つからない（空）場合のセーフティ
+                    if nextVideoId is None:
+                        # 1. オープニング動画が設定されていれば、時間稼ぎとして引用
+                        opening_video = config("OPENING_VIDEO_ID")
+                        if opening_video:
+                            logger.info("キューが空のため、時間稼ぎとしてオープニング動画 (%s) を再生します", opening_video)
+                            nextVideoId = opening_video
+                            break
+
+                        # 2. オープニング動画もない場合は、キュー補充を待機
+                        now = datetime.now()
+                        if (now - last_wait_comment_time).total_seconds() >= 60:
+                            wait_msg = "【お知らせ】現在リクエスト動画の補充を待機しています... (リクエスト歓迎！)"
+                            try:
+                                live.showMessage(currentLiveId, wait_msg, session)
+                            except Exception as e:
+                                logger.warning("待機メッセージのコメント送信に失敗しました: %s", e)
+                            last_wait_comment_time = now
+
+                        logger.info("再生可能な動画がないため、10秒間待機します...")
+                        clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=10))
                             
                 videoDetail = None
+                if (
+                    is_requested
+                    and not database.wasLastDequeuedRequestTagsValidated()
+                ):
+                    request_tags = [
+                        tag.strip()
+                        for tag in config("REQTAGS", "").split(",")
+                        if tag.strip()
+                    ]
+                    request_tags_exact = [
+                        tag.strip()
+                        for tag in config("REQTAGS_EXACT", "").split(",")
+                        if tag.strip()
+                    ]
+                    if request_tags or request_tags_exact:
+                        try:
+                            videoDetail = quote.getThumbInfo(nextVideoId)
+                        except (
+                            requests.RequestException,
+                            ValueError,
+                            ParseError,
+                        ) as err:
+                            logger.warning(
+                                "リクエスト動画の必須タグを確認できません: %s (%s)",
+                                nextVideoId,
+                                err,
+                            )
+                            comment_requests = database.popCommentRequestNumbers(
+                                nextVideoId
+                            )
+                            comment_listener.reply_to_requests(
+                                comment_requests,
+                                send_request_reply,
+                                "タグを確認できなかったため、今回は再生できませんでした",
+                            )
+                            continue
+
+                        if not personality.matchesRequestTags(
+                            videoDetail.get("tags", []),
+                            request_tags,
+                            request_tags_exact,
+                        ):
+                            logger.info(
+                                "リクエストを必須タグ条件で除外しました: %s",
+                                nextVideoId,
+                            )
+                            comment_requests = database.popCommentRequestNumbers(
+                                nextVideoId
+                            )
+                            comment_listener.reply_to_requests(
+                                comment_requests,
+                                send_request_reply,
+                                "リクエスト対象のタグが含まれていません",
+                            )
+                            continue
+
                 logger.info("引用を開始します: {0}".format(nextVideoId))
                 currentLiveEnd = live.getEndTime(currentLiveId, session)
                 ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
                 videoInfo = quote.getVideoInfo(nextVideoId, session, set(config("NG_TAGS").split(",")), ngTagsExact=ng_tags_exact_set)
                 if videoInfo[0] is False:
                     logger.warning("V20 引用不能エラーのためスキップします: {0} {1}".format(nextVideoId, currentLiveId))
+
+                    comment_requests = database.popCommentRequestNumbers(nextVideoId)
+                    comment_listener.reply_to_unquotable_requests(
+                        comment_requests, send_request_reply
+                    )
 
                     if is_requested:
                         reject_msg_nico = "リクエスト動画({0})は引用不可のためスキップしました。".format(nextVideoId)
@@ -819,6 +987,7 @@ def run():
                                 logger.warning("スキップ通知のDiscord送信に失敗しました: %s", err)
 
                     continue
+                database.popCommentRequestNumbers(nextVideoId)
                 if datetime.now(timezone.utc) + videoInfo[1] > currentLiveEnd - timedelta(minutes=1):
                     logger.info("引用アボート: 時間内に引用が終了しない見込みです")
                     database.priorityEnqueueAsync(nextVideoId)
@@ -902,62 +1071,6 @@ def run():
                             last_started_slot = (active_slot_key, active_slot_idx)
 
                             # 先にフラグをアクティブにし、Preloaderによる自動補充を一時停止する（レースコンディション回避）
-                if (
-                    is_requested
-                    and not database.wasLastDequeuedRequestTagsValidated()
-                ):
-                    request_tags = [
-                        tag.strip()
-                        for tag in config("REQTAGS", "").split(",")
-                        if tag.strip()
-                    ]
-                    request_tags_exact = [
-                        tag.strip()
-                        for tag in config("REQTAGS_EXACT", "").split(",")
-                        if tag.strip()
-                    ]
-                    if request_tags or request_tags_exact:
-                        try:
-                            videoDetail = quote.getThumbInfo(nextVideoId)
-                        except (
-                            requests.RequestException,
-                            ValueError,
-                            ParseError,
-                        ) as err:
-                            logger.warning(
-                                "リクエスト動画の必須タグを確認できません: %s (%s)",
-                                nextVideoId,
-                                err,
-                            )
-                            comment_requests = database.popCommentRequestNumbers(
-                                nextVideoId
-                            )
-                            comment_listener.reply_to_requests(
-                                comment_requests,
-                                send_request_reply,
-                                "タグを確認できなかったため、今回は再生できませんでした",
-                            )
-                            continue
-
-                        if not personality.matchesRequestTags(
-                            videoDetail.get("tags", []),
-                            request_tags,
-                            request_tags_exact,
-                        ):
-                            logger.info(
-                                "リクエストを必須タグ条件で除外しました: %s",
-                                nextVideoId,
-                            )
-                            comment_requests = database.popCommentRequestNumbers(
-                                nextVideoId
-                            )
-                            comment_listener.reply_to_requests(
-                                comment_requests,
-                                send_request_reply,
-                                "リクエスト対象のタグが含まれていません",
-                            )
-                            continue
-
                             database.publish_settings({"PICKUP_MODE_ACTIVE": "True"})
                             os.environ["PICKUP_MODE_ACTIVE"] = "True"
                             pickup_active = True
@@ -965,11 +1078,6 @@ def run():
                             # 運営コメントで通知
                             start_msg = "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
                             live.showMessage(currentLiveId, start_msg, session)
-                    comment_requests = database.popCommentRequestNumbers(nextVideoId)
-                    comment_listener.reply_to_unquotable_requests(
-                        comment_requests, send_request_reply
-                    )
-
 
                             # 現在のキューを退避し、新着ピックアップと入れ替え
                             database.backupCurrentQueue()
@@ -987,7 +1095,6 @@ def run():
                                     logger.critical("ロールバック中のキュー復元に失敗しました: %s", restore_err)
                             else:
                                 logger.info("バックアップが未作成のため、ロールバックでのキュー復元はスキップします。")
-                database.popCommentRequestNumbers(nextVideoId)
                             
                             # フラグを False に戻す
                             try:
@@ -1128,18 +1235,18 @@ def run():
                 logger.info("引用終了見込み時刻になりました")
                 database.clearNowPlaying()
                 
+            if comment_request_stop is not None:
+                comment_request_stop.set()
+                comment_request_stop = None
             if watcher is not None:
                 watcher.stop()
                 watcher = None
             logger.info("放送が終了しました: {0}".format(currentLiveId))
     except Exception:
+        if "comment_request_stop" in locals() and comment_request_stop is not None:
+            comment_request_stop.set()
         if watcher is not None:
             watcher.stop()
         t = format_exc()
         logger.critical("例外がキャッチされませんでした\n```\n{0}\n```".format(t))
         sys.exit(0)
-            if comment_request_stop is not None:
-                comment_request_stop.set()
-                comment_request_stop = None
-        if "comment_request_stop" in locals() and comment_request_stop is not None:
-            comment_request_stop.set()

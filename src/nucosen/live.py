@@ -17,14 +17,15 @@ You should have received a copy of the GNU Affero General Public License
 along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-from datetime import datetime, time as datetime_time, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from logging import getLogger
 from typing import Any, Dict, List, Optional, Tuple
+import json
 import os
 import sys
 import time
-
 from threading import Lock
+
 from requests import get, post, put
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
@@ -76,6 +77,11 @@ _WEEKDAY_MAP = {
     "sat": 5, "5": 5, "土": 5,
     "sun": 6, "6": 6, "日": 6,
 }
+RESERVE_BEFORE_END_MINUTES = 10
+
+
+class NoReservationSlotError(RuntimeError):
+    pass
 
 
 def _get_reserve_tz() -> timezone:
@@ -95,7 +101,7 @@ def parse_reserve_weekdays() -> set[int]:
 
 def parse_reserve_slots() -> List[Tuple[int, int, Optional[int]]]:
     """Parse RESERVE_SLOTS (e.g. '00:00,12:00' or '00:00/360,20:00/240') into sorted (hour, minute, duration_or_None)."""
-    raw = _get_conf("RESERVE_SLOTS", default="00:00,12:00")
+    raw = _get_conf("RESERVE_SLOTS", default="00:00")
     slots: List[Tuple[int, int, Optional[int]]] = []
     for item in raw.split(","):
         item = item.strip()
@@ -125,9 +131,86 @@ def parse_reserve_slots() -> List[Tuple[int, int, Optional[int]]]:
             getLogger(__name__).warning("無効なスロット時刻指定を無視します: %s", item)
 
     if not slots:
-        slots = [(0, 0, None), (12, 0, None)]
+        slots = [(0, 0, None)]
     slots.sort(key=lambda x: (x[0], x[1]))
     return slots
+
+
+def parse_reserve_blackout_periods() -> List[Tuple[date, date]]:
+    """Parse inclusive reservation blackout date ranges."""
+    raw = _get_conf("RESERVE_BLACKOUTS", default="[]").strip()
+    if not raw:
+        return []
+    try:
+        periods = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("RESERVE_BLACKOUTS の JSON が不正です") from exc
+    if not isinstance(periods, list):
+        raise ValueError("RESERVE_BLACKOUTS は配列で指定してください")
+
+    parsed: List[Tuple[date, date]] = []
+    for period in periods:
+        try:
+            if not isinstance(period, dict):
+                raise ValueError("休止期間データがオブジェクトではありません")
+            start_text = str(period["start_date"])
+            end_text = str(period["end_date"])
+            start_date = date.fromisoformat(start_text)
+            end_date = date.fromisoformat(end_text)
+            if start_date.isoformat() != start_text or end_date.isoformat() != end_text:
+                raise ValueError("日付は YYYY-MM-DD 形式で指定してください")
+            if start_date > end_date:
+                raise ValueError("休止期間の終了日は開始日以降にしてください")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"無効な RESERVE_BLACKOUTS 期間です: {exc}") from exc
+        parsed.append((start_date, end_date))
+    return sorted(parsed)
+
+
+def _is_blackout_date(target_date: date, periods: List[Tuple[date, date]]) -> bool:
+    return any(start <= target_date <= end for start, end in periods)
+
+
+def parse_reserve_calendar() -> Dict[date, List[Tuple[int, int, int]]]:
+    """Parse one-off reservation entries keyed by local date."""
+    raw = _get_conf("RESERVE_CALENDAR", default="[]").strip()
+    if not raw:
+        return {}
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError:
+        getLogger(__name__).warning("RESERVE_CALENDAR の JSON が不正なため、週次設定を使用します")
+        return {}
+    if not isinstance(entries, list):
+        getLogger(__name__).warning("RESERVE_CALENDAR は配列で指定してください")
+        return {}
+
+    by_date: Dict[date, List[Tuple[int, int, int]]] = {}
+    for entry in entries:
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError("予定データがオブジェクトではありません")
+            date_text = str(entry["date"])
+            event_date = date.fromisoformat(date_text)
+            if event_date.isoformat() != date_text:
+                raise ValueError("日付は YYYY-MM-DD 形式で指定してください")
+            time_text = str(entry["time"])
+            event_time = datetime_time.fromisoformat(time_text)
+            if event_time.strftime("%H:%M") != time_text:
+                raise ValueError("時刻は HH:MM 形式で指定してください")
+            duration = int(entry["duration_minutes"])
+            if not 30 <= duration <= 1440:
+                raise ValueError("放送時間は30〜1440分で指定してください")
+        except (KeyError, TypeError, ValueError) as exc:
+            getLogger(__name__).warning("無効な RESERVE_CALENDAR 予定を無視します: %s", exc)
+            continue
+        by_date.setdefault(event_date, []).append(
+            (event_time.hour, event_time.minute, duration)
+        )
+
+    for day_slots in by_date.values():
+        day_slots.sort(key=lambda slot: (slot[0], slot[1]))
+    return by_date
 
 
 def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bool = True) -> Tuple[datetime, int]:
@@ -137,22 +220,44 @@ def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bo
     lead_minutes = max(0, _get_conf_int("RESERVE_MIN_LEAD_MINUTES", 5)) if include_lead_time else 0
     allowed_weekdays = parse_reserve_weekdays()
     slots = parse_reserve_slots()
+    calendar = parse_reserve_calendar()
+    blackout_periods = parse_reserve_blackout_periods()
+    if len(slots) != 1 or any(len(day_slots) > 1 for day_slots in calendar.values()):
+        raise ValueError("終了10分前予約は1日1枠の設定に限り対応しています")
 
     base_now = datetime.now(tz=tz) if now is None else now.astimezone(tz)
     threshold = base_now + timedelta(minutes=lead_minutes)
 
-    for day_offset in range(0, 15):
+    for day_offset in range(0, 367):
         target_date = base_now.date() + timedelta(days=day_offset)
-        if target_date.weekday() not in allowed_weekdays:
+        if _is_blackout_date(target_date, blackout_periods):
             continue
-        for hh, mm, slot_dur in slots:
+        calendar_slots = calendar.get(target_date)
+        if calendar_slots is not None:
+            day_slots = calendar_slots
+        elif target_date.weekday() in allowed_weekdays:
+            day_slots = [
+                (hh, mm, slot_dur if slot_dur is not None else default_duration)
+                for hh, mm, slot_dur in slots
+            ]
+        else:
+            continue
+
+        for hh, mm, duration in day_slots:
             candidate = datetime.combine(target_date, datetime_time(hour=hh, minute=mm, tzinfo=tz))
             if candidate >= threshold:
-                return (candidate.astimezone(timezone.utc), slot_dur if slot_dur is not None else default_duration)
+                return (candidate.astimezone(timezone.utc), duration)
 
-    getLogger(__name__).error("E10 放送開始時刻算出エラー (フォールバック時刻を使用します)")
-    fallback = datetime.combine(base_now.date() + timedelta(days=1), datetime_time(hour=0, tzinfo=tz))
-    return (fallback.astimezone(timezone.utc), default_duration)
+    raise NoReservationSlotError("E10 次の367日間に予約可能な放送枠がありません")
+
+
+def shouldReserveNextLive(
+    current_live_end: datetime, now: Optional[datetime] = None
+) -> bool:
+    """Return whether the current live is within ten minutes of its scheduled end."""
+    now_utc = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    end_utc = current_live_end.astimezone(timezone.utc)
+    return now_utc >= end_utc - timedelta(minutes=RESERVE_BEFORE_END_MINUTES)
 
 
 @retry(
@@ -193,6 +298,7 @@ def sGetLives(session: Session) -> Tuple[str, str]:
 
 
 _last_message_time = 0.0
+_operator_comment_lock = Lock()
 
 
 @retry(
@@ -298,7 +404,6 @@ def generateLiveDict(category: str, communityId: str, tags: List[str]):
         "isAutoCommentFilterEnabled": False,
         "maxQuality": _get_conf("RESERVE_MAX_QUALITY", default="6Mbps720p") or "6Mbps720p",
         "rightsItems": [],
-_operator_comment_lock = Lock()
         "isCppLinkable": False,
         "isCppAutoRegistration": False
     }
@@ -345,9 +450,10 @@ def getStartTimeOfNextLive(now: Optional[datetime] = None) -> datetime:
 
 def reserveLiveToGetOverMaintenance(
     liveDict: Dict[Any, Any], defaultStartTime: datetime, session: Session
-):
+) -> List[Tuple[datetime, int]]:
     step_minutes = max(5, _get_conf_int("RESERVE_MAINTENANCE_STEP_MINUTES", 30))
     max_hours = max(1, _get_conf_int("RESERVE_MAINTENANCE_MAX_HOURS", 24))
+    reserved_slots: List[Tuple[datetime, int]] = []
 
     endTime = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
     currentDuration = int((endTime - defaultStartTime).total_seconds()) // 60
@@ -357,6 +463,7 @@ def reserveLiveToGetOverMaintenance(
         while currentDuration > 0:
             resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
             if resp.status_code == 201:
+                reserved_slots.append((defaultStartTime, currentDuration))
                 break
             currentDuration -= step_minutes
             getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
@@ -365,7 +472,12 @@ def reserveLiveToGetOverMaintenance(
 
     currentStartTime: datetime = defaultStartTime + timedelta(minutes=max(step_minutes, currentDuration))
     max_attempts = max(1, (max_hours * 60) // step_minutes)
+    blackout_periods = parse_reserve_blackout_periods()
     for _ in range(max_attempts):
+        local_date = currentStartTime.astimezone(_get_reserve_tz()).date()
+        if _is_blackout_date(local_date, blackout_periods):
+            currentStartTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
+            continue
         endTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
         liveDuration = int((endTime - currentStartTime).total_seconds()) // 60
         if liveDuration <= 0:
@@ -373,25 +485,24 @@ def reserveLiveToGetOverMaintenance(
             continue
         resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
         if resp.status_code == 201:
+            reserved_slots.append((currentStartTime, liveDuration))
             break
         currentStartTime += timedelta(minutes=step_minutes)
         getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
     else:
         getLogger(__name__).error("E21 枠予約失敗")
+    return reserved_slots
 
 
-@retry(
-    NetworkErrors,
-    tries=10,
-    delay=1,
-    backoff=2,
-    logger=getLogger(__name__ + ".reserveLive"),
-)
 def reserveLive(
     title: str, communityId: str, tags: List[str], session: Session
-) -> None:
+) -> List[Tuple[datetime, int]]:
     liveDict = generateLiveDict(title, communityId, tags)
-    startTime, duration = getNextReservationSlot()
+    try:
+        startTime, duration = getNextReservationSlot()
+    except NoReservationSlotError:
+        getLogger(__name__).warning("予約可能な放送枠がないため、枠予約をスキップします")
+        return []
     getLogger(__name__).info(
         "次枠予約を実行します: start=%s (UTC), duration=%d分",
         startTime.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -404,13 +515,15 @@ def reserveLive(
     if responseMeta.get("status", 0) not in [201, 400]:
         getLogger(__name__).warning("W20 枠予約失敗 {0}".format(responseJson))
         response.raise_for_status()
-        return
+        return []
     elif responseMeta["status"] == 201:
         getLogger(__name__).info("予約完了/{0}".format(responseJson))
+        return [(startTime, duration)]
     elif responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE":
-        reserveLiveToGetOverMaintenance(liveDict, startTime, session)
+        return reserveLiveToGetOverMaintenance(liveDict, startTime, session)
     else:
         response.raise_for_status()
+        return []
 
 
 @retry(
