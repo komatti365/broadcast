@@ -109,20 +109,44 @@ def _quote_bot_uri() -> str:
         return "https://services-eapi.spi.nicovideo.jp/v1/services/quotation/contents/{0}/bots"
     return "https://services-eapi.spi.nicovideo.jp/v1/tools/live/contents/{0}/quotation"
 
-@retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".getCurrent"))
+GET_CURRENT_500_RETRIES = 3
+GET_CURRENT_500_DELAY = 2.0
+
+
+@retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".getCurrent"))
 def getCurrent(liveId: str, session: Session) -> Optional[str]:
     url = _quote_bot_uri()
-    nicovideo_delay()
-    resp = get(url.format(liveId), cookies=session.cookie)
-    if resp.status_code == 401:
-        session.login()
-        raise ReLoggedIn("L10 ログインセッション更新")
-    if resp.status_code == 404:
-        return None
-    resp.raise_for_status()
-    quotationData = dict(resp.json())
-    quotationContent = quotationData.get("currentContent", {}).get("id", None)
-    return quotationContent
+    logger = getLogger(__name__ + ".getCurrent")
+    for attempt in range(GET_CURRENT_500_RETRIES):
+        nicovideo_delay()
+        resp = get(url.format(liveId), cookies=session.cookie)
+        if resp.status_code == 401:
+            session.login()
+            raise ReLoggedIn("L10 ログインセッション更新")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code == 500:
+            if attempt + 1 < GET_CURRENT_500_RETRIES:
+                wait_seconds = GET_CURRENT_500_DELAY * (attempt + 1)
+                logger.info(
+                    "引用状態の取得で500エラーが発生しました (%s, %d/%d)。%.0f秒後に再試行します。",
+                    liveId,
+                    attempt + 1,
+                    GET_CURRENT_500_RETRIES,
+                    wait_seconds,
+                )
+                sleep(wait_seconds)
+                continue
+            logger.info(
+                "引用状態の取得が500エラーのため、未引用として処理を続行します: %s",
+                liveId,
+            )
+            return None
+        resp.raise_for_status()
+        quotationData = dict(resp.json())
+        quotationContent = (quotationData.get("currentContent") or {}).get("id", None)
+        return quotationContent
+    return None
 
 
 @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".stop"))
@@ -263,8 +287,9 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
 
 
 @retry(NetworkErrors, tries=10, delay=5, backoff=2, logger=getLogger(__name__ + ".once"))
-def once(liveId: str, videoId: str, session: Session) -> timedelta:
-    stop(liveId, session)
+def once(liveId: str, videoId: str, session: Session, *, skip_stop: bool = False) -> timedelta:
+    if not skip_stop:
+        stop(liveId, session)
 
     url = _quote_bot_uri()
     payload = {

@@ -361,17 +361,27 @@ def start_settings_reloader(database, settings_keys, config, logger):
     return t
 
 
-def _notify_reserved_slots(current_id, reserved_slots, session, logger):
-    for start_time, duration in reserved_slots:
-        message = (
-            "放送枠を予約しました: "
-            f"{start_time.strftime('%Y-%m-%d %H:%M UTC')} "
-            f"(放送時間 {duration}分)"
-        )
+def _notify_reserved_slots(current_id, reserved_live_ids, session, logger):
+    notified_ids = set()
+    for next_live_id in reserved_live_ids:
+        if not isinstance(next_live_id, str):
+            continue
+        cleaned_id = next_live_id.strip()
+        if not cleaned_id or cleaned_id == current_id or cleaned_id in notified_ids:
+            continue
+        notified_ids.add(cleaned_id)
+        message = f"次の放送枠を予約しました: {cleaned_id}"
         try:
             live.showMessage(current_id, message, session)
         except live.NetworkErrors + (RuntimeError, ValueError) as err:
             logger.error("予約完了後の運営コメント通知に失敗しました: %s", err)
+
+
+def _get_existing_quote(live_id, session, is_fresh_frame, logger):
+    if is_fresh_frame:
+        logger.info("新枠の開始を検知したため、既存引用の確認をスキップします: %s", live_id)
+        return None
+    return quote.getCurrent(live_id, session)
 
 
 def start_reservation_monitor(session, config, config_bool, logger):
@@ -440,16 +450,16 @@ def start_reservation_monitor(session, config, config_bool, logger):
 
                 current_end = live.getEndTime(current_id, session)
                 if live.shouldReserveNextLive(current_end, now):
-                    reserved_slots = live.reserveLive(
+                    reserved_live_ids = live.reserveLive(
                         title=config("LIVE_TITLE"),
                         communityId=config("COMMUNITY"),
                         tags=config("TAGS").split(","),
                         session=session,
                     )
-                    if reserved_slots:
+                    if reserved_live_ids:
                         reserved_for_current = current_id
                         _notify_reserved_slots(
-                            current_id, reserved_slots, session, monitor_logger
+                            current_id, reserved_live_ids, session, monitor_logger
                         )
                 time.sleep(15)
             except live.NetworkErrors + (ValueError, RuntimeError) as err:
@@ -634,10 +644,18 @@ def run():
         comment_request_stop = None
         pending_reservation_notifications = []
         quoted_video_count = 0
+        previous_live_id = None
         while True:
             is_fresh_frame = False
             logger.debug("現枠・次枠の確保開始")
             liveIDs = live.getLives(session)
+            if previous_live_id is not None and liveIDs[0] == previous_live_id:
+                logger.info("前枠 (%s) の終了反映を待機しています。", previous_live_id)
+                for _ in range(6):
+                    clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=5))
+                    liveIDs = live.getLives(session)
+                    if liveIDs[0] != previous_live_id:
+                        break
             if liveIDs[0] is None:
                 if liveIDs[1] is None:
                     logger.warning("W0L 枠未検出")
@@ -681,11 +699,13 @@ def run():
 
             if liveIDs[0] is not None and liveIDs[1] is not None:
                 liveIDs = live.sGetLives(session)
+            if previous_live_id is not None and liveIDs[0] is not None and liveIDs[0] != previous_live_id:
+                is_fresh_frame = True
             logger.info("現枠: {0}, 次枠: {1}".format(liveIDs[0], liveIDs[1]))
 
             logger.debug("現存する引用状態の処理")
             currentLiveEnd = live.getEndTime(liveIDs[0], session)
-            currentQuote = quote.getCurrent(liveIDs[0], session)
+            currentQuote = _get_existing_quote(liveIDs[0], session, is_fresh_frame, logger)
             if currentQuote is not None:
                 if currentQuote == get_specific_video_ids()[MAINTENANCE]:
                     logger.info("メンテナンス動画の引用を検知しました")
@@ -1172,7 +1192,7 @@ def run():
                             pickup_active = False
                 # ----------------------------------
 
-                quote.once(currentLiveId, nextVideoId, session)
+                quote.once(currentLiveId, nextVideoId, session, skip_stop=is_opening)
                 quoted_video_count += 1
                 if quoted_video_count % 5 == 0:
                     try:
@@ -1282,6 +1302,7 @@ def run():
                 watcher.stop()
                 watcher = None
             logger.info("放送が終了しました: {0}".format(currentLiveId))
+            previous_live_id = currentLiveId
     except Exception:
         if "comment_request_stop" in locals() and comment_request_stop is not None:
             comment_request_stop.set()

@@ -22,6 +22,7 @@ from logging import getLogger
 from typing import Any, Dict, List, Optional, Tuple
 import json
 import os
+import re
 import sys
 import time
 from threading import Lock
@@ -445,12 +446,69 @@ def getStartTimeOfNextLive(now: Optional[datetime] = None) -> datetime:
     return start_utc
 
 
+def _extract_reserved_live_id(response: Response) -> Optional[str]:
+    try:
+        response_json = response.json()
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not isinstance(response_json, dict):
+        return None
+
+    candidates: List[Dict[Any, Any]] = []
+    data = response_json.get("data")
+    if isinstance(data, dict):
+        candidates.append(data)
+        program = data.get("program")
+        if isinstance(program, dict):
+            candidates.append(program)
+    candidates.append(response_json)
+
+    for candidate in candidates:
+        for key in ("id", "programId", "nvid", "liveId", "nicoliveProgramId"):
+            val = candidate.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    for candidate in candidates:
+        for key in ("watchPageUrl", "url"):
+            val = candidate.get(key)
+            if isinstance(val, str):
+                match = re.search(r"\b(lv\d+)\b", val)
+                if match:
+                    return match.group(1)
+
+    return None
+
+
+def _resolve_reserved_live_id(
+    response: Response, session: Session, seen_ids: Optional[set[str]] = None
+) -> Optional[str]:
+    reserved_id = _extract_reserved_live_id(response)
+    if reserved_id:
+        return reserved_id
+
+    try:
+        _, next_id = getLives(session)
+    except NetworkErrors + (ValueError, RuntimeError) as err:
+        getLogger(__name__).warning("予約後の次枠ID取得に失敗しました: %s", err)
+        return None
+
+    if isinstance(next_id, str):
+        cleaned = next_id.strip()
+        if cleaned and (seen_ids is None or cleaned not in seen_ids):
+            return cleaned
+
+    getLogger(__name__).warning("予約完了レスポンスから次枠IDを取得できませんでした")
+    return None
+
+
 def reserveLiveToGetOverMaintenance(
     liveDict: Dict[Any, Any], defaultStartTime: datetime, session: Session
-) -> List[Tuple[datetime, int]]:
+) -> List[str]:
     step_minutes = max(5, _get_conf_int("RESERVE_MAINTENANCE_STEP_MINUTES", 30))
     max_hours = max(1, _get_conf_int("RESERVE_MAINTENANCE_MAX_HOURS", 24))
-    reserved_slots: List[Tuple[datetime, int]] = []
+    reserved_live_ids: List[str] = []
+    seen_ids: set[str] = set()
 
     endTime = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
     currentDuration = int((endTime - defaultStartTime).total_seconds()) // 60
@@ -460,7 +518,10 @@ def reserveLiveToGetOverMaintenance(
         while currentDuration > 0:
             resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
             if resp.status_code == 201:
-                reserved_slots.append((defaultStartTime, currentDuration))
+                reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
+                if reserved_id and reserved_id not in seen_ids:
+                    reserved_live_ids.append(reserved_id)
+                    seen_ids.add(reserved_id)
                 break
             currentDuration -= step_minutes
             getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
@@ -482,18 +543,21 @@ def reserveLiveToGetOverMaintenance(
             continue
         resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
         if resp.status_code == 201:
-            reserved_slots.append((currentStartTime, liveDuration))
+            reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
+            if reserved_id and reserved_id not in seen_ids:
+                reserved_live_ids.append(reserved_id)
+                seen_ids.add(reserved_id)
             break
         currentStartTime += timedelta(minutes=step_minutes)
         getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
     else:
         getLogger(__name__).error("E21 枠予約失敗")
-    return reserved_slots
+    return reserved_live_ids
 
 
 def reserveLive(
     title: str, communityId: str, tags: List[str], session: Session
-) -> List[Tuple[datetime, int]]:
+) -> List[str]:
     liveDict = generateLiveDict(title, communityId, tags)
     try:
         startTime, duration = getNextReservationSlot()
@@ -515,7 +579,8 @@ def reserveLive(
         return []
     elif responseMeta["status"] == 201:
         getLogger(__name__).info("予約完了/{0}".format(responseJson))
-        return [(startTime, duration)]
+        reserved_id = _resolve_reserved_live_id(response, session)
+        return [reserved_id] if reserved_id else []
     elif responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE":
         return reserveLiveToGetOverMaintenance(liveDict, startTime, session)
     else:
