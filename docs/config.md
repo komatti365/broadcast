@@ -18,7 +18,7 @@ NUCOSen Broadcastが読み取る環境変数の一覧は次の通りです。
 | NICO_COOKIE_FILE | （省略可）ログイン時のクッキーを保存/再利用するファイルパス。指定すると初回ログイン後にクッキーが保存され、次回以降はそのファイルからクッキーを読み込んで再利用します |
 | NICO_REQUEST_DELAY | （省略可）ニコニコAPI呼び出し前の待機秒数。視聴者相当の遅延を入れるための設定。省略時は1.0秒。 |
 | LOGGING_DISCORD_WEBHOOK | （機密）ログの送信先。DiscordのウェブフックURL |
-| DISCORD_VIDEOINFO_WEBHOOK | （機密）動画情報通知に使うDiscordのウェブフックURL。未指定時はLOGGING_DISCORD_WEBHOOKを代替利用します |
+| DISCORD_VIDEOINFO_WEBHOOK | （機密）動画情報通知に使うDiscordのウェブフックURL。環境変数またはSETTINGS_URLの設定DBで指定できます。未指定時はLOGGING_DISCORD_WEBHOOKを代替利用します |
 | DISCORD_ON_VIDEOINFO | （省略可）1を指定すると引用開始時に動画情報をDiscordに送信します |
 | DISCORD_VIDEOINFO_TEXT | （省略可）動画情報通知メッセージのテンプレート。{title},{id},{length},{view},{comment},{mylist},{description} が使えます |
 | BROADCASTER_ON_VIDEOINFO | （省略可）1を指定すると引用開始時に放送者コメントで動画情報を表示します |
@@ -44,12 +44,13 @@ NUCOSen Broadcastが読み取る環境変数の一覧は次の通りです。
 | NUCOSEN_TIMESHIFT_ENABLED | （省略可）省略しない場合は1を指定すること。指定すると、配信のタイムシフトを公開する。省略した場合はタイムシフトは非公開にする。 |
 | NUCOSEN_USER_AD_DISABLED | （省略可）省略しない場合は1を指定すること。指定すると、ニコニ広告を無効にする。 |
 | NUCOSEN_AUTO_RESERVE | （省略可）自動枠取りを有効にするか。省略時またはTrue/1を指定すると自動で次枠を確保する。Falseを指定すると自動枠取りを行わない。 |
+| RESERVE_SLOTS | （省略可）週次の予約開始時刻。`HH:MM` を半角コンマ区切りで複数指定できます（例：`09:00/240,20:00/360`）。`/分` はその枠の放送時間で、省略時は `DURATION_OVERWRITE` を使います。自動予約では、現在時刻以降の次の設定時刻を選びます。 |
 | NUCOSEN_MAINTENANCE_MESSAGE | （省略可）指定すると、メンテナンス画面の投稿者コメントが置き換えられる |
 | NUCOSEN_CLOSING_MESSAGE | （省略可）指定すると、配信終了の投稿者コメントが置き換えられる |
 | MIN_ALLOWABLE_DURATION | （省略可）省略しない場合は自然数を指定すること。指定すると、ランダム放送で許容する動画の最短長さが変更される（例：100を指定すると1分40秒未満の動画はランダム再生されない）。省略した場合は45秒。リクエストの審査には影響しない。 |
 | MAX_ALLOWABLE_DURATION | （省略可）省略しない場合は自然数を指定すること。指定すると、ランダム放送で許容する動画の最短長さが変更される（例：100を指定すると1分40秒未満の動画はランダム再生されない）。省略した場合は10分。MIN_ALLOWABLE_DURATIONより小さい値となった場合は、最短許容時間の値+10分。リクエストの審査には影響しない。 |
 | NG_VIDEO_IDS | （省略可）省略しない場合はsm123,sm456のようにコンマ区切りで動画IDを列挙すること。指定すると、指定された動画はランダム放送でピックアップしない。 |
-| RESERVE_CALENDAR | （内部利用向け・サポート対象外）nucosen-admin の日付指定予定。JSON配列で、各予定に `date` (`YYYY-MM-DD`)、`time` (`HH:MM`)、`duration_minutes` (30〜1440) を指定します。予定を登録した日はその予定のみを使い、未登録日は週次設定を使います。時刻は `RESERVE_TIMEZONE_OFFSET` 基準です。終了10分前予約は1日1枠に対応します。 |
+| RESERVE_CALENDAR | （内部利用向け・サポート対象外）nucosen-admin の日付指定予定。JSON配列で、各予定に `date` (`YYYY-MM-DD`)、`time` (`HH:MM`)、`duration_minutes` (30〜1440) を指定します。同じ日に複数の異なる時刻を登録でき、その日の週次設定を置き換えます。時刻は `RESERVE_TIMEZONE_OFFSET` 基準です。 |
 | RESERVE_BLACKOUTS | （内部利用向け・サポート対象外）nucosen-admin の放送休止期間。JSON配列で、各期間に `start_date` と `end_date` (`YYYY-MM-DD`) を指定します。両日を含む期間として扱い、期間中は曜日設定・カレンダー予定にかかわらず新しい予約を作成しません。既に予約済みの枠は自動取消しされないため、配信サイト側で手動取消ししてください。 |
 | QUOTE_LAYOUT | （省略可）引用時のレイアウト・表示方法を1〜4の数値で一括指定します。省略時（デフォルト）は `3` です。<br />・`1`: 自配信メイン / 引用サブ（映像あり）<br />・`2`: 自配信メイン / 引用サブ（音声のみ）<br />・`3`: 引用メイン / 自配信サブ（映像あり）<br />・`4`: 引用メイン / 自配信サブ（音声のみ） |
 | MAIN_VOLUME | （省略可）省略しない場合は0.3などの0以上1以下の数値を指定すること。指定すると、メインに設定されている配信の音量を設定された値に上書きする。省略した場合は0.5。 |

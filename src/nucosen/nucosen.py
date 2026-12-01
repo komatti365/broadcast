@@ -35,6 +35,49 @@ from decouple import AutoConfig
 from nucosen import clock, comment_listener, db, live, personality, quote, sessionCookie
 
 
+_SETTINGS_KEYS = {
+    "LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS", "REQTAGS_EXACT", "CATEGORY_TAGS", "GENRE_TAGS",
+    "DISCORD_ON_VIDEOINFO", "DISCORD_VIDEOINFO_WEBHOOK", "DISCORD_VIDEOINFO_TEXT",
+    "BROADCASTER_ON_VIDEOINFO", "BROADCASTER_VIDEOINFO_TEXT",
+    "QUEUE_PRELOAD_SIZE", "NG_TAGS", "NG_TAGS_EXACT",
+    "USE_OLD_VIDEO_API", "USE_OLD_QUOTE_BOT", "IGNORE_QUOTABLE_CHECK",
+    "MAINTENANCE_VIDEO_ID", "CLOSING_VIDEO_ID", "NUCOSEN_UA_PREFIX",
+    "NUCOSEN_LIVE_DESCRIPTION", "NUCOSEN_TIMESHIFT_ENABLED",
+    "NUCOSEN_USER_AD_DISABLED", "NUCOSEN_MAINTENANCE_MESSAGE",
+    "NUCOSEN_CLOSING_MESSAGE", "OPENING_VIDEO_ID", "NUCOSEN_OPENING_MESSAGE",
+    "MIN_ALLOWABLE_DURATION",
+    "MAX_ALLOWABLE_DURATION", "NG_VIDEO_IDS",
+    "MAIN_VOLUME", "SUB_VOLUME", "DURATION_OVERWRITE",
+    "QUOTE_LAYOUT",
+    "NICO_REQUEST_DELAY", "NUCOSEN_AUTO_RESERVE",
+    "RESERVE_SLOTS", "RESERVE_WEEKDAYS", "RESERVE_TIMEZONE_OFFSET",
+    "RESERVE_CALENDAR", "RESERVE_BLACKOUTS",
+    "RESERVE_MIN_LEAD_MINUTES", "RESERVE_MAINTENANCE_STEP_MINUTES",
+    "RESERVE_MAINTENANCE_MAX_HOURS", "RESERVE_MAX_QUALITY",
+    "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
+    "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
+    "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE"
+}
+_SENSITIVE_SETTINGS = {"DISCORD_VIDEOINFO_WEBHOOK"}
+
+
+def _apply_database_settings(settings, settings_keys):
+    for key, value in settings.items():
+        if key in settings_keys and value != "":
+            os.environ[key] = value
+
+
+def _get_publishable_settings(settings_keys, config):
+    settings = {}
+    for key in settings_keys:
+        if key in _SENSITIVE_SETTINGS:
+            continue
+        value = config(key, default="")
+        if value != "":
+            settings[key] = value
+    return settings
+
+
 def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, config):
     """キューの残り登録数をバックグラウンドスレッドで常に監視・補充する preloader を開始します。"""
     def preloader_loop():
@@ -291,7 +334,10 @@ def start_settings_reloader(database, settings_keys, config, logger):
                         old_val = os.environ.get(key, "")
                         if old_val != value:
                             os.environ[key] = value
-                            if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS"):
+                            if (
+                                key in _SENSITIVE_SETTINGS
+                                or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS")
+                            ):
                                 updated_keys.append(f"{key}: updated")
                             else:
                                 updated_keys.append(f"{key}: {old_val} -> {value}")
@@ -421,33 +467,9 @@ def run():
 
     try:
         database = db.RestDbIo()
-        settings_keys = {
-            "LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS", "REQTAGS_EXACT", "CATEGORY_TAGS", "GENRE_TAGS",
-            "DISCORD_ON_VIDEOINFO", "DISCORD_VIDEOINFO_TEXT",
-            "BROADCASTER_ON_VIDEOINFO", "BROADCASTER_VIDEOINFO_TEXT",
-            "QUEUE_PRELOAD_SIZE", "NG_TAGS", "NG_TAGS_EXACT",
-            "USE_OLD_VIDEO_API", "USE_OLD_QUOTE_BOT", "IGNORE_QUOTABLE_CHECK",
-            "MAINTENANCE_VIDEO_ID", "CLOSING_VIDEO_ID", "NUCOSEN_UA_PREFIX",
-            "NUCOSEN_LIVE_DESCRIPTION", "NUCOSEN_TIMESHIFT_ENABLED",
-            "NUCOSEN_USER_AD_DISABLED", "NUCOSEN_MAINTENANCE_MESSAGE",
-            "NUCOSEN_CLOSING_MESSAGE", "OPENING_VIDEO_ID", "NUCOSEN_OPENING_MESSAGE",
-            "MIN_ALLOWABLE_DURATION",
-            "MAX_ALLOWABLE_DURATION", "NG_VIDEO_IDS",
-            "MAIN_VOLUME", "SUB_VOLUME", "DURATION_OVERWRITE",
-            "QUOTE_LAYOUT",
-            "NICO_REQUEST_DELAY", "NUCOSEN_AUTO_RESERVE",
-            "RESERVE_SLOTS", "RESERVE_WEEKDAYS", "RESERVE_TIMEZONE_OFFSET",
-            "RESERVE_CALENDAR", "RESERVE_BLACKOUTS",
-            "RESERVE_MIN_LEAD_MINUTES", "RESERVE_MAINTENANCE_STEP_MINUTES",
-            "RESERVE_MAINTENANCE_MAX_HOURS", "RESERVE_MAX_QUALITY",
-            "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
-            "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
-            "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE"
-        }
+        settings_keys = _SETTINGS_KEYS
         db_settings = database.get_settings()
-        for key, value in db_settings.items():
-            if key in settings_keys and value != "":
-                os.environ[key] = value
+        _apply_database_settings(db_settings, settings_keys)
 
         configLoader = AutoConfig(getcwd())
 
@@ -474,11 +496,7 @@ def run():
             except (TypeError, ValueError):
                 return default
 
-        current_settings = {
-            key: config(key, default="")
-            for key in settings_keys
-        }
-        current_settings = {key: value for key, value in current_settings.items() if value != ""}
+        current_settings = _get_publishable_settings(settings_keys, config)
         database.publish_settings(current_settings)
 
         cooldownHistory = collections.deque(maxlen=max(0, config_int("COOLDOWN_SIZE", 50)))
@@ -508,8 +526,16 @@ def run():
             if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
                 logger.warning("無効なDiscord Webhook URLのため通知をスキップしました")
                 return
-            resp = requests.post(url, json={"content": content}, timeout=10)
-            resp.raise_for_status()
+            try:
+                resp = requests.post(url, json={"content": content}, timeout=10)
+                resp.raise_for_status()
+            except requests.RequestException as err:
+                status_code = getattr(err.response, "status_code", None)
+                if status_code is not None:
+                    raise RuntimeError(
+                        f"Discord Webhook送信失敗 (HTTP {status_code})"
+                    ) from None
+                raise RuntimeError("Discord Webhook送信失敗") from None
 
         def get_specific_video_ids() -> list[str]:
             return [

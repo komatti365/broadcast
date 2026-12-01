@@ -22,11 +22,11 @@ class CalendarReservationTests(unittest.TestCase):
             "RESERVE_BLACKOUTS": json.dumps(blackout_periods or []),
         }
 
-    def _next_slot(self, now, calendar_entries, blackout_periods=None):
+    def _next_slot(self, now, calendar_entries, blackout_periods=None, slots="19:00"):
         with patch(
             "nucosen.live._get_conf",
             side_effect=lambda key, default="": self._config(
-                calendar_entries, blackout_periods
+                calendar_entries, blackout_periods, slots
             ).get(key, default),
         ):
             return getNextReservationSlot(now=now)
@@ -127,17 +127,36 @@ class CalendarReservationTests(unittest.TestCase):
             with self.assertRaises(NoReservationSlotError):
                 getNextReservationSlot(now=now)
 
-    def test_multiple_daily_slots_are_rejected_for_ten_minute_booking(self):
-        config = self._config([])
-        config["RESERVE_SLOTS"] = "00:00,12:00"
-        with patch(
-            "nucosen.live._get_conf",
-            side_effect=lambda key, default="": config.get(key, default),
-        ):
-            with self.assertRaisesRegex(ValueError, "1日1枠"):
-                getNextReservationSlot(
-                    now=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-                )
+    def test_next_upcoming_weekly_slot_is_selected_from_multiple_daily_slots(self):
+        start, duration = self._next_slot(
+            datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            [],
+            slots="12:00,20:00",
+        )
+
+        self.assertEqual(start, datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc))
+        self.assertEqual(duration, 720)
+
+    def test_multiple_weekly_slots_roll_over_to_next_day(self):
+        start, _ = self._next_slot(
+            datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+            [],
+            slots="12:00,20:00",
+        )
+
+        self.assertEqual(start, datetime(2026, 12, 2, 3, 0, tzinfo=timezone.utc))
+
+    def test_next_upcoming_calendar_slot_is_selected_from_multiple_daily_entries(self):
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        entries = [
+            {"date": "2026-12-01", "time": "12:00", "duration_minutes": 60},
+            {"date": "2026-12-01", "time": "20:00", "duration_minutes": 90},
+        ]
+
+        start, duration = self._next_slot(now, entries)
+
+        self.assertEqual(start, datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc))
+        self.assertEqual(duration, 90)
 
 
 if __name__ == "__main__":

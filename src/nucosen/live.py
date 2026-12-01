@@ -222,9 +222,6 @@ def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bo
     slots = parse_reserve_slots()
     calendar = parse_reserve_calendar()
     blackout_periods = parse_reserve_blackout_periods()
-    if len(slots) != 1 or any(len(day_slots) > 1 for day_slots in calendar.values()):
-        raise ValueError("終了10分前予約は1日1枠の設定に限り対応しています")
-
     base_now = datetime.now(tz=tz) if now is None else now.astimezone(tz)
     threshold = base_now + timedelta(minutes=lead_minutes)
 

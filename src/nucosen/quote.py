@@ -104,14 +104,14 @@ def get_layout_settings() -> dict:
             "isSoundOnly": sub_sound_only
         }
     }
-quoteBotUri = \
-    "https://services-eapi.spi.nicovideo.jp/v1/services/quotation/contents/{0}/bots" \
-    if config("USE_OLD_QUOTE_BOT",default=False) else \
-    "https://services-eapi.spi.nicovideo.jp/v1/tools/live/contents/{0}/quotation"
+def _quote_bot_uri() -> str:
+    if boolConfig("USE_OLD_QUOTE_BOT", default=False):
+        return "https://services-eapi.spi.nicovideo.jp/v1/services/quotation/contents/{0}/bots"
+    return "https://services-eapi.spi.nicovideo.jp/v1/tools/live/contents/{0}/quotation"
 
 @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".getCurrent"))
 def getCurrent(liveId: str, session: Session) -> Optional[str]:
-    url = quoteBotUri
+    url = _quote_bot_uri()
     nicovideo_delay()
     resp = get(url.format(liveId), cookies=session.cookie)
     if resp.status_code == 401:
@@ -127,7 +127,7 @@ def getCurrent(liveId: str, session: Session) -> Optional[str]:
 
 @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".stop"))
 def stop(liveId: str, session: Session):
-    url = quoteBotUri
+    url = _quote_bot_uri()
     nicovideo_delay()
     resp = delete(url.format(liveId), cookies=session.cookie)
     if resp.status_code == 401:
@@ -266,7 +266,7 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
 def once(liveId: str, videoId: str, session: Session) -> timedelta:
     stop(liveId, session)
 
-    url = quoteBotUri
+    url = _quote_bot_uri()
     payload = {
         "layout": get_layout_settings(),
         "contents": [
@@ -315,7 +315,7 @@ def loop(liveId: str, videoId: str, session: Session):
 def setLoop(liveId: str, session: Session):
     sleep(1)
     nicovideo_delay()
-    url = quoteBotUri + "/layout"
+    url = _quote_bot_uri() + "/layout"
     payload = {
         "layout": get_layout_settings(),
         "repeat": True
