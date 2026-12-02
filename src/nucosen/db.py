@@ -139,6 +139,26 @@ class RestDbIo(object):
         resp = delete(self.__queueUrl+"/"+itemId, headers=self.__header)
         resp.raise_for_status()
 
+    @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".clearNonPriorityQueue"))
+    def clearNonPriorityQueue(self) -> int:
+        """自動補充された通常キュー（priority が True でない要素）のみを削除します。"""
+        query = '?h={"$fields":{"_id":1,"priority":1}}'
+        resp = get(self.__queueUrl + query, headers=self.__header)
+        resp.raise_for_status()
+        items: List[Dict[str, Any]] = resp.json()
+        target_ids = [
+            item["_id"]
+            for item in items
+            if item.get("_id") is not None and not item.get("priority", False)
+        ]
+        if not target_ids:
+            return 0
+        import json
+        delete_query = '?q={"_id":{"$in":' + json.dumps(target_ids) + '}}'
+        delete_resp = delete(self.__queueUrl + "/*" + delete_query, headers=self.__header)
+        delete_resp.raise_for_status()
+        return len(target_ids)
+
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".get_settings"))
     def get_settings(self) -> Dict[str, str]:
         if self.__settingsUrl is None:

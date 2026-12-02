@@ -17,6 +17,7 @@ You should have received a copy of the GNU Affero General Public License
 along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from logging import getLogger
 from typing import Any, Dict, List, Optional, Tuple
@@ -172,8 +173,62 @@ def _is_blackout_date(target_date: date, periods: List[Tuple[date, date]]) -> bo
     return any(start <= target_date <= end for start, end in periods)
 
 
-def parse_reserve_calendar() -> Dict[date, List[Tuple[int, int, int]]]:
-    """Parse one-off reservation entries keyed by local date."""
+@dataclass(frozen=True)
+class EventPickupConfig:
+    slot_key: str
+    event_name: str
+    tags: Tuple[str, ...]
+    exact_tags: Tuple[str, ...]
+    probability: int
+    start_utc: datetime
+    end_utc: datetime
+
+
+def _normalize_tag_tuple(raw: Any) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        return ()
+
+    normalized: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        lowered = cleaned.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            normalized.append(cleaned)
+    return tuple(normalized)
+
+
+def _parse_event_pickup_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "t", "y", "yes")
+    return bool(value)
+
+
+def _parse_event_probability(value: Any, default: int = 70) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(100, parsed))
+
+
+def parse_reserve_calendar_entries() -> Dict[date, List[Dict[str, Any]]]:
+    """Parse one-off reservation entries (including optional event pickup settings) keyed by local date."""
     raw = _get_conf("RESERVE_CALENDAR", default="[]").strip()
     if not raw:
         return {}
@@ -186,7 +241,8 @@ def parse_reserve_calendar() -> Dict[date, List[Tuple[int, int, int]]]:
         getLogger(__name__).warning("RESERVE_CALENDAR は配列で指定してください")
         return {}
 
-    by_date: Dict[date, List[Tuple[int, int, int]]] = {}
+    tz = _get_reserve_tz()
+    by_date: Dict[date, List[Dict[str, Any]]] = {}
     for entry in entries:
         try:
             if not isinstance(entry, dict):
@@ -205,13 +261,142 @@ def parse_reserve_calendar() -> Dict[date, List[Tuple[int, int, int]]]:
         except (KeyError, TypeError, ValueError) as exc:
             getLogger(__name__).warning("無効な RESERVE_CALENDAR 予定を無視します: %s", exc)
             continue
+
+        event_pickup: Optional[EventPickupConfig] = None
+        if _parse_event_pickup_bool(entry.get("event_pickup_enabled", False)):
+            slot_key = f"{event_date.isoformat()}T{event_time.strftime('%H:%M')}"
+            event_tags = _normalize_tag_tuple(entry.get("event_tags"))
+            event_tags_exact = _normalize_tag_tuple(entry.get("event_tags_exact"))
+            if event_tags or event_tags_exact:
+                start_local = datetime.combine(event_date, event_time, tzinfo=tz)
+                start_utc = start_local.astimezone(timezone.utc)
+                end_utc = start_utc + timedelta(minutes=duration)
+                event_name = str(entry.get("event_name") or "").strip()[:60]
+                probability = _parse_event_probability(entry.get("event_probability", 70))
+                event_pickup = EventPickupConfig(
+                    slot_key=slot_key,
+                    event_name=event_name,
+                    tags=event_tags,
+                    exact_tags=event_tags_exact,
+                    probability=probability,
+                    start_utc=start_utc,
+                    end_utc=end_utc,
+                )
+            else:
+                getLogger(__name__).warning(
+                    "イベントピックアップが有効ですが優先タグが未設定のため無視します: %s",
+                    slot_key,
+                )
+
         by_date.setdefault(event_date, []).append(
-            (event_time.hour, event_time.minute, duration)
+            {
+                "hour": event_time.hour,
+                "minute": event_time.minute,
+                "duration_minutes": duration,
+                "event_pickup": event_pickup,
+            }
         )
 
     for day_slots in by_date.values():
-        day_slots.sort(key=lambda slot: (slot[0], slot[1]))
+        day_slots.sort(key=lambda slot: (slot["hour"], slot["minute"]))
     return by_date
+
+
+def parse_reserve_calendar() -> Dict[date, List[Tuple[int, int, int]]]:
+    """Parse one-off reservation entries keyed by local date."""
+    parsed_entries = parse_reserve_calendar_entries()
+    return {
+        event_date: [
+            (slot["hour"], slot["minute"], slot["duration_minutes"])
+            for slot in day_slots
+        ]
+        for event_date, day_slots in parsed_entries.items()
+    }
+
+
+def get_active_event_pickup(now: Optional[datetime] = None) -> Optional[EventPickupConfig]:
+    """Return the active EventPickupConfig for the given time, or None if inactive."""
+    tz = _get_reserve_tz()
+    now_utc = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    local_today = now_utc.astimezone(tz).date()
+    blackout_periods = parse_reserve_blackout_periods()
+    entries_by_date = parse_reserve_calendar_entries()
+
+    active_candidates: List[EventPickupConfig] = []
+    for day_offset in (-1, 0, 1):
+        entry_date = local_today + timedelta(days=day_offset)
+        if _is_blackout_date(entry_date, blackout_periods):
+            continue
+        for entry in entries_by_date.get(entry_date, []):
+            event_pickup = entry.get("event_pickup")
+            if event_pickup is not None and event_pickup.start_utc <= now_utc < event_pickup.end_utc:
+                active_candidates.append(event_pickup)
+
+    if not active_candidates:
+        return None
+    return max(active_candidates, key=lambda ep: ep.start_utc)
+
+
+def get_event_pickup_for_slot(start_time_utc: datetime) -> Optional[EventPickupConfig]:
+    """Return EventPickupConfig matching the exact slot start time, if any."""
+    tz = _get_reserve_tz()
+    target_utc = start_time_utc.astimezone(timezone.utc)
+    local_date = target_utc.astimezone(tz).date()
+    blackout_periods = parse_reserve_blackout_periods()
+    if _is_blackout_date(local_date, blackout_periods):
+        return None
+
+    for entry in parse_reserve_calendar_entries().get(local_date, []):
+        event_pickup = entry.get("event_pickup")
+        if event_pickup is not None and event_pickup.start_utc == target_utc:
+            return event_pickup
+    return None
+
+
+def apply_event_pickup_to_live_metadata(
+    title: str,
+    tags: List[str],
+    event_pickup: Optional[EventPickupConfig],
+    max_tags: int = 10,
+    max_title_length: int = 100,
+) -> Tuple[str, List[str]]:
+    """Apply event name to live title and append event priority tags to broadcast tags."""
+    if event_pickup is None:
+        return title, list(tags)
+
+    effective_title = (title or "").strip()
+    if event_pickup.event_name:
+        marker = f"【{event_pickup.event_name}】"
+        if marker not in effective_title:
+            candidate = f"{effective_title} {marker}" if effective_title else marker
+            if len(candidate) <= max_title_length:
+                effective_title = candidate
+            elif len(marker) >= max_title_length:
+                effective_title = marker[:max_title_length]
+            else:
+                avail = max_title_length - len(marker) - 1
+                if avail > 0 and effective_title:
+                    effective_title = f"{effective_title[:avail].rstrip()} {marker}"
+                else:
+                    effective_title = marker
+
+    merged_tags: List[str] = []
+    seen_tags: set[str] = set()
+    for tag in list(tags) + list(event_pickup.tags) + list(event_pickup.exact_tags):
+        if not isinstance(tag, str):
+            continue
+        cleaned = tag.strip()
+        if not cleaned:
+            continue
+        lowered = cleaned.lower()
+        if lowered in seen_tags:
+            continue
+        seen_tags.add(lowered)
+        merged_tags.append(cleaned)
+        if len(merged_tags) >= max_tags:
+            break
+
+    return effective_title, merged_tags
 
 
 def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bool = True) -> Tuple[datetime, int]:
@@ -558,12 +743,16 @@ def reserveLiveToGetOverMaintenance(
 def reserveLive(
     title: str, communityId: str, tags: List[str], session: Session
 ) -> List[str]:
-    liveDict = generateLiveDict(title, communityId, tags)
     try:
         startTime, duration = getNextReservationSlot()
     except NoReservationSlotError:
         getLogger(__name__).warning("予約可能な放送枠がないため、枠予約をスキップします")
         return []
+    event_pickup = get_event_pickup_for_slot(startTime)
+    effective_title, effective_tags = apply_event_pickup_to_live_metadata(
+        title, tags, event_pickup
+    )
+    liveDict = generateLiveDict(effective_title, communityId, effective_tags)
     getLogger(__name__).info(
         "次枠予約を実行します: start=%s (UTC), duration=%d分",
         startTime.strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -78,7 +78,214 @@ def _get_publishable_settings(settings_keys, config):
     return settings
 
 
-def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, config):
+def _merge_tag_lists(base_tags: list[str], extra_tags: tuple[str, ...] | list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for tag in list(base_tags) + list(extra_tags):
+        if not isinstance(tag, str):
+            continue
+        cleaned = tag.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        merged.append(cleaned)
+    return merged
+
+
+def _merge_request_tags(
+    base_tags: list[str],
+    base_exact_tags: list[str],
+    active_event: live.EventPickupConfig | None,
+) -> tuple[list[str], list[str]]:
+    if active_event is None:
+        return list(base_tags), list(base_exact_tags)
+    return (
+        _merge_tag_lists(base_tags, active_event.tags),
+        _merge_tag_lists(base_exact_tags, active_event.exact_tags),
+    )
+
+
+def _format_event_pickup_tags_summary(event_pickup: live.EventPickupConfig) -> str:
+    parts = []
+    if event_pickup.tags:
+        parts.append("部分一致: " + ", ".join(event_pickup.tags))
+    if event_pickup.exact_tags:
+        parts.append("完全一致: " + ", ".join(event_pickup.exact_tags))
+    return " / ".join(parts) if parts else "なし"
+
+
+def _build_event_pickup_start_message(event_pickup: live.EventPickupConfig) -> str:
+    label = event_pickup.event_name or "イベント"
+    tags_summary = _format_event_pickup_tags_summary(event_pickup)
+    return (
+        f"【運営からのお知らせ】イベントピックアップモード「{label}」を開始します！"
+        f"優先タグ対象動画の出現率が {event_pickup.probability}% になります。"
+        f"（優先タグ: {tags_summary}）"
+    )
+
+
+def _build_event_pickup_end_message(event_pickup: live.EventPickupConfig) -> str:
+    label = event_pickup.event_name or "イベント"
+    return (
+        f"【運営からのお知らせ】イベントピックアップモード「{label}」を終了し、"
+        "通常運用に戻ります。"
+    )
+
+
+def _send_logging_discord_message(config, message: str, logger) -> None:
+    webhook = config("LOGGING_DISCORD_WEBHOOK", default="")
+    if not webhook or not webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+        return
+    try:
+        resp = requests.post(webhook, json={"content": message}, timeout=10)
+        resp.raise_for_status()
+    except Exception as err:
+        logger.warning("イベントピックアップ通知のDiscord送信に失敗しました: %s", err)
+
+
+class EventPickupCoordinator:
+    """放送カレンダー連動のイベントピックアップ状態遷移・キュー再構築・通知を管理する。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.current_event: live.EventPickupConfig | None = None
+        self._pending_live_messages: list[str] = []
+
+    def get_current_event(self) -> live.EventPickupConfig | None:
+        with self._lock:
+            return self.current_event
+
+    def _dispatch_discord(self, message: str, config, notify_discord, logger) -> None:
+        if notify_discord is not None:
+            try:
+                notify_discord(message)
+            except Exception as err:
+                logger.warning("イベントピックアップDiscord通知に失敗しました: %s", err)
+            return
+        if config is not None:
+            _send_logging_discord_message(config, message, logger)
+
+    def _dispatch_live_message(self, message: str, live_id: str | None, session, logger) -> None:
+        if live_id and session is not None:
+            try:
+                live.showMessage(live_id, message, session)
+            except Exception as err:
+                logger.warning("イベントピックアップの運営コメント送信に失敗しました: %s", err)
+        else:
+            self._pending_live_messages.append(message)
+
+    def _stop_new_arrival_pickup_if_active(self, database, config, logger) -> None:
+        if config is None:
+            return
+        is_active = config("PICKUP_MODE_ACTIVE", default="False").lower() in ("true", "1", "t", "y", "yes")
+        if not is_active:
+            return
+        logger.info("イベントピックアップモード開始のため、進行中の新着ピックアップモードを終了します。")
+        try:
+            if database is not None:
+                database.restoreBackupQueue()
+        except Exception as err:
+            logger.error("イベント移行時の新着ピックアップバックアップ復元に失敗しました: %s", err)
+        try:
+            if database is not None:
+                database.publish_settings({"PICKUP_MODE_ACTIVE": "False"})
+        except Exception as err:
+            logger.error("イベント移行時の PICKUP_MODE_ACTIVE 更新に失敗しました: %s", err)
+        os.environ["PICKUP_MODE_ACTIVE"] = "False"
+
+    def _clear_non_priority_queue(self, database, wake_preloader, logger) -> None:
+        if database is not None:
+            try:
+                removed = database.clearNonPriorityQueue()
+                logger.info("イベントピックアップ切替に伴い自動補充キューを %d 件クリアしました", removed)
+            except Exception as err:
+                logger.warning("自動補充キューのクリアに失敗しました: %s", err)
+        if wake_preloader is not None:
+            wake_preloader.set()
+
+    def sync(
+        self,
+        now: datetime | None = None,
+        live_id: str | None = None,
+        session=None,
+        database=None,
+        config=None,
+        wake_preloader=None,
+        notify_discord=None,
+        logger=None,
+    ) -> live.EventPickupConfig | None:
+        log = logger or getLogger(__name__ + ".event_pickup")
+        try:
+            active_event = live.get_active_event_pickup(now=now)
+        except Exception as err:
+            log.warning("イベントピックアップ状態の判定に失敗しました: %s", err)
+            return self.get_current_event()
+
+        with self._lock:
+            previous = self.current_event
+            if active_event is not None and (previous is None or previous.slot_key != active_event.slot_key):
+                if previous is not None:
+                    end_msg = _build_event_pickup_end_message(previous)
+                    self._dispatch_discord(end_msg, config, notify_discord, log)
+                    self._dispatch_live_message(end_msg, live_id, session, log)
+                self._stop_new_arrival_pickup_if_active(database, config, log)
+                self._clear_non_priority_queue(database, wake_preloader, log)
+                self.current_event = active_event
+                start_msg = _build_event_pickup_start_message(active_event)
+                log.info(
+                    "イベントピックアップモードを開始します: %s (出現率 %d%%, %s)",
+                    active_event.event_name or active_event.slot_key,
+                    active_event.probability,
+                    _format_event_pickup_tags_summary(active_event),
+                )
+                self._dispatch_discord(start_msg, config, notify_discord, log)
+                self._dispatch_live_message(start_msg, live_id, session, log)
+            elif active_event is not None and previous is not None and (
+                previous.tags != active_event.tags
+                or previous.exact_tags != active_event.exact_tags
+                or previous.probability != active_event.probability
+                or previous.event_name != active_event.event_name
+            ):
+                self._clear_non_priority_queue(database, wake_preloader, log)
+                self.current_event = active_event
+                label = active_event.event_name or "イベント"
+                update_msg = (
+                    f"【イベント設定更新】「{label}」の優先タグ・出現率 ({active_event.probability}%) "
+                    f"を更新しました（優先タグ: {_format_event_pickup_tags_summary(active_event)}）。"
+                )
+                log.info(update_msg)
+                self._dispatch_discord(update_msg, config, notify_discord, log)
+            elif active_event is None and previous is not None:
+                self.current_event = None
+                self._clear_non_priority_queue(database, wake_preloader, log)
+                end_msg = _build_event_pickup_end_message(previous)
+                log.info("イベントピックアップモードを終了しました: %s", previous.event_name or previous.slot_key)
+                self._dispatch_discord(end_msg, config, notify_discord, log)
+                self._dispatch_live_message(end_msg, live_id, session, log)
+
+            if live_id and session is not None and self._pending_live_messages:
+                pending = list(self._pending_live_messages)
+                self._pending_live_messages.clear()
+                for msg in pending:
+                    try:
+                        live.showMessage(live_id, msg, session)
+                    except Exception as err:
+                        log.warning("保留中イベント通知の運営コメント送信に失敗しました: %s", err)
+
+            return self.current_event
+
+
+def start_queue_preloader(
+    database,
+    session,
+    cooldownHistory,
+    cooldown_lock,
+    config,
+    event_coordinator: EventPickupCoordinator | None = None,
+    wake_event: threading.Event | None = None,
+    current_live_id_getter=None,
+    notify_discord=None,
+):
     """キューの残り登録数をバックグラウンドスレッドで常に監視・補充する preloader を開始します。"""
     def preloader_loop():
         logger = getLogger(__name__ + ".preloader")
@@ -89,6 +296,23 @@ def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, con
         
         while True:
             try:
+                live_id_for_notify = current_live_id_getter() if current_live_id_getter is not None else None
+                if event_coordinator is not None:
+                    active_event = event_coordinator.sync(
+                        live_id=live_id_for_notify,
+                        session=session,
+                        database=database,
+                        config=config,
+                        wake_preloader=wake_event,
+                        notify_discord=notify_discord,
+                        logger=logger,
+                    )
+                else:
+                    try:
+                        active_event = live.get_active_event_pickup()
+                    except Exception:
+                        active_event = None
+
                 pickup_active = config("PICKUP_MODE_ACTIVE", default="False").lower() in ("true", "1", "t", "y", "yes")
 
                 # QUEUE_PRELOAD_SIZE の動的取得
@@ -159,12 +383,21 @@ def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, con
                             logger.error("【新着自動補充】新着自動補充の選出に失敗しました: %s", pickup_err)
                             selections = []
                     else:
-                        # 通常のランダム自動補充
-                        logger.info(
-                            "キュー不足を検知しました（通常モード）: 現在 %d 件, 目標 %d 件。補充を開始します。",
-                            current_queue_count,
-                            queuePreloadSize,
-                        )
+                        # 通常のランダム自動補充（イベントピックアップ対応）
+                        if active_event is not None:
+                            logger.info(
+                                "キュー不足を検知しました（イベントピックアップモード: %s, 出現率 %d%%）: 現在 %d 件, 目標 %d 件。補充を開始します。",
+                                active_event.event_name or active_event.slot_key,
+                                active_event.probability,
+                                current_queue_count,
+                                queuePreloadSize,
+                            )
+                        else:
+                            logger.info(
+                                "キュー不足を検知しました（通常モード）: 現在 %d 件, 目標 %d 件。補充を開始します。",
+                                current_queue_count,
+                                queuePreloadSize,
+                            )
                         max_attempts = 5
                         
                         # 現在キューにあるIDとcooldownHistoryとマージして重複を防止
@@ -189,8 +422,23 @@ def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, con
                         while missing > 0 and max_attempts > 0:
                             try:
                                 # 補充用動画IDの選定
-                                selection, _ = personality.randomSelection(
-                                    config("REQTAGS").split(","), session, ng_tags_set, temp_cooldown, categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
+                                if active_event is not None:
+                                    selection, _, _ = personality.randomSelectionWithEventPickup(
+                                        config("REQTAGS").split(","),
+                                        session,
+                                        ng_tags_set,
+                                        temp_cooldown,
+                                        categoryTags=category_tags_list,
+                                        genreTags=genre_tags_list,
+                                        exactTags=req_tags_exact,
+                                        ngTagsExact=ng_tags_exact_set,
+                                        eventTags=list(active_event.tags),
+                                        eventExactTags=list(active_event.exact_tags),
+                                        eventProbability=active_event.probability,
+                                    )
+                                else:
+                                    selection, _ = personality.randomSelection(
+                                        config("REQTAGS").split(","), session, ng_tags_set, temp_cooldown, categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
                                 selections.append(selection)
                                 temp_cooldown.add(selection)
                                 missing -= 1
@@ -205,7 +453,11 @@ def start_queue_preloader(database, session, cooldownHistory, cooldown_lock, con
             except Exception as err:
                 logger.error("キュー補充監視スレッドで予期せぬエラーが発生しました: %s", err)
             
-            time.sleep(30) # 30秒ごとに監視
+            if wake_event is not None:
+                wake_event.wait(timeout=30)
+                wake_event.clear()
+            else:
+                time.sleep(30) # 30秒ごとに監視
 
     t = threading.Thread(target=preloader_loop, name="QueuePreloader", daemon=True)
     t.start()
@@ -318,7 +570,7 @@ def start_pickup_preparer(database, session, config):
     return t
 
 
-def start_settings_reloader(database, settings_keys, config, logger):
+def start_settings_reloader(database, settings_keys, config, logger, on_settings_updated=None):
     """DB設定をバックグラウンドスレッドで定期的に再ロードし、環境変数に反映する reloader を開始します。"""
     def reloader_loop():
         reloader_logger = getLogger(__name__ + ".settings_reloader")
@@ -329,11 +581,14 @@ def start_settings_reloader(database, settings_keys, config, logger):
             try:
                 latest_settings = database.get_settings()
                 updated_keys = []
+                calendar_updated = False
                 for key, value in latest_settings.items():
                     if key in settings_keys and value != "":
                         old_val = os.environ.get(key, "")
                         if old_val != value:
                             os.environ[key] = value
+                            if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", "RESERVE_TIMEZONE_OFFSET"):
+                                calendar_updated = True
                             if (
                                 key in _SENSITIVE_SETTINGS
                                 or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS")
@@ -342,6 +597,11 @@ def start_settings_reloader(database, settings_keys, config, logger):
                             else:
                                 updated_keys.append(f"{key}: {old_val} -> {value}")
                 if updated_keys:
+                    if calendar_updated and on_settings_updated is not None:
+                        try:
+                            on_settings_updated()
+                        except Exception as cb_err:
+                            reloader_logger.warning("設定更新コールバックの実行に失敗しました: %s", cb_err)
                     update_msg = "DB設定が更新され、環境変数に反映されました:\n" + "\n".join(updated_keys)
                     reloader_logger.info(update_msg)
                     webhook = config("LOGGING_DISCORD_WEBHOOK", default="")
@@ -630,14 +890,39 @@ def run():
             session.login()
         logger.debug("チャンネルループ開始")
 
+        preloader_wake_event = threading.Event()
+        event_coordinator = EventPickupCoordinator()
+        current_live_id_ref: list[str | None] = [None]
+
+        def _notify_event_discord(message: str) -> None:
+            webhook = config("LOGGING_DISCORD_WEBHOOK", default="")
+            if webhook:
+                _send_discord_notification(webhook, message)
+
         # バックグラウンドでキュー監視・補充スレッドを起動
-        start_queue_preloader(database, session, cooldownHistory, cooldown_lock, config)
+        start_queue_preloader(
+            database,
+            session,
+            cooldownHistory,
+            cooldown_lock,
+            config,
+            event_coordinator=event_coordinator,
+            wake_event=preloader_wake_event,
+            current_live_id_getter=lambda: current_live_id_ref[0],
+            notify_discord=_notify_event_discord,
+        )
 
         # バックグラウンドで新着ピックアップキュー準備スレッドを起動
         start_pickup_preparer(database, session, config)
 
         # バックグラウンドでDB設定の定期更新スレッドを起動
-        start_settings_reloader(database, settings_keys, config, logger)
+        start_settings_reloader(
+            database,
+            settings_keys,
+            config,
+            logger,
+            on_settings_updated=preloader_wake_event.set,
+        )
 
         start_reservation_monitor(session, config, config_bool, logger)
 
@@ -749,6 +1034,7 @@ def run():
             currentLiveId = liveIDs[0]
             if currentLiveId is None:
                 raise RuntimeError("V10 現枠IDを取得できません")
+            current_live_id_ref[0] = currentLiveId
             if pending_reservation_notifications:
                 _notify_reserved_slots(
                     currentLiveId,
@@ -758,6 +1044,12 @@ def run():
                 )
                 pending_reservation_notifications.clear()
             logger.info("放送の準備が整いました: {0}".format(currentLiveId))
+
+            def _get_active_event_for_request():
+                try:
+                    return live.get_active_event_pickup()
+                except Exception:
+                    return event_coordinator.get_current_event()
 
             def send_request_reply(live_id: str, comment_no: int, message: str) -> None:
                 live.showMessage(live_id, f">>{comment_no} {message}", session)
@@ -773,6 +1065,11 @@ def run():
                     for tag in config("REQTAGS_EXACT", "").split(",")
                     if tag.strip()
                 ]
+                request_tags, request_tags_exact = _merge_request_tags(
+                    request_tags,
+                    request_tags_exact,
+                    _get_active_event_for_request(),
+                )
                 if not request_tags and not request_tags_exact:
                     return None
 
@@ -811,6 +1108,11 @@ def run():
                     for tag in config("REQTAGS_EXACT", "").split(",")
                     if tag.strip()
                 ]
+                request_tags, request_tags_exact = _merge_request_tags(
+                    request_tags,
+                    request_tags_exact,
+                    _get_active_event_for_request(),
+                )
                 tag_lookup_errors: dict[str, Exception] = {}
 
                 def get_video_tags(video_id: str) -> list[str]:
@@ -871,6 +1173,15 @@ def run():
             is_first_video = (currentQuote is None) and is_fresh_frame
             is_fresh_frame = False
             while True:
+                active_event = event_coordinator.sync(
+                    live_id=currentLiveId,
+                    session=session,
+                    database=database,
+                    config=config,
+                    wake_preloader=preloader_wake_event,
+                    notify_discord=_notify_event_discord,
+                    logger=logger,
+                )
 
                 nextVideoId = None
                 is_requested = False
@@ -918,8 +1229,23 @@ def run():
                                 ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
                                 with cooldown_lock:
                                     history_copy = list(cooldownHistory)
-                                selection, _ = personality.randomSelection(
-                                    config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
+                                if active_event is not None:
+                                    selection, _, _ = personality.randomSelectionWithEventPickup(
+                                        config("REQTAGS").split(","),
+                                        session,
+                                        set(config("NG_TAGS").split(",")),
+                                        set(history_copy),
+                                        categoryTags=category_tags_list,
+                                        genreTags=genre_tags_list,
+                                        exactTags=req_tags_exact,
+                                        ngTagsExact=ng_tags_exact_set,
+                                        eventTags=list(active_event.tags),
+                                        eventExactTags=list(active_event.exact_tags),
+                                        eventProbability=active_event.probability,
+                                    )
+                                else:
+                                    selection, _ = personality.randomSelection(
+                                        config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
                                 nextVideoId = selection
                     except Exception as err:
                         logger.warning("動画の取得または緊急補充に失敗しました: %s", err)
@@ -962,6 +1288,11 @@ def run():
                         for tag in config("REQTAGS_EXACT", "").split(",")
                         if tag.strip()
                     ]
+                    request_tags, request_tags_exact = _merge_request_tags(
+                        request_tags,
+                        request_tags_exact,
+                        _get_active_event_for_request(),
+                    )
                     if request_tags or request_tags_exact:
                         try:
                             videoDetail = quote.getThumbInfo(nextVideoId)
@@ -1094,7 +1425,7 @@ def run():
                 target_end_time = now_utc + videoInfo[1]
 
                 # 1. 開始判定：「次の引用でピックアップモードのいずれかの開始時刻を超えそうになると」
-                if not pickup_active and not is_special:
+                if not pickup_active and not is_special and active_event is None:
                     active_slot = None
                     active_slot_idx = None
                     active_slot_key = None
@@ -1271,6 +1602,11 @@ def run():
                             tags_message += f"\n【対象カテゴリタグ】{config('CATEGORY_TAGS')}"
                         if config('GENRE_TAGS'):
                             tags_message += f"\n【対象ジャンル】{config('GENRE_TAGS')}"
+                        if active_event is not None:
+                            tags_message += (
+                                f"\n【開催中イベント】{active_event.event_name or 'イベント'}"
+                                f" (出現率 {active_event.probability}%, {_format_event_pickup_tags_summary(active_event)})"
+                            )
                         live.showMessage(currentLiveId, tags_message, session)
                     except Exception as err:
                         logger.warning("タグ一覧の運営コメント送信に失敗しました: %s", err)
@@ -1298,6 +1634,7 @@ def run():
             if comment_request_stop is not None:
                 comment_request_stop.set()
                 comment_request_stop = None
+            current_live_id_ref[0] = None
             if watcher is not None:
                 watcher.stop()
                 watcher = None

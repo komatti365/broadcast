@@ -284,6 +284,94 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
     raise RetryRequested("V31 セレクション失敗 {0} {1}".format(tag, offset))
 
 
+def randomSelectionWithEventPickup(
+    tags: List[str],
+    session: Session,
+    ngTags: set,
+    cooldownVideos: set = None,
+    categoryTags: List[str] = None,
+    genreTags: List[str] = None,
+    exactTags: List[str] = None,
+    ngTagsExact: set = None,
+    eventTags: Optional[List[str]] = None,
+    eventExactTags: Optional[List[str]] = None,
+    eventProbability: int = 0,
+) -> Tuple[str, str, bool]:
+    """イベント優先タグの出現率を考慮してランダム選出を行います。(video_id, tag, is_event) を返します。"""
+    clean_normal_tags = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
+    clean_normal_exact_tags = [t.strip() for t in (exactTags or []) if isinstance(t, str) and t.strip()]
+    clean_event_tags = [t.strip() for t in (eventTags or []) if isinstance(t, str) and t.strip()]
+    clean_event_exact_tags = [t.strip() for t in (eventExactTags or []) if isinstance(t, str) and t.strip()]
+
+    has_normal = bool(clean_normal_tags or clean_normal_exact_tags)
+    has_event = bool(clean_event_tags or clean_event_exact_tags)
+    prob = max(0, min(100, int(eventProbability)))
+
+    try_event_first = has_event and ((not has_normal) or (prob > 0 and randint(1, 100) <= prob))
+    if try_event_first:
+        try:
+            video_id, matched_tag = randomSelection(
+                clean_event_tags,
+                session,
+                ngTags,
+                cooldownVideos,
+                categoryTags=categoryTags,
+                genreTags=genreTags,
+                exactTags=clean_event_exact_tags,
+                ngTagsExact=ngTagsExact,
+            )
+            return video_id, matched_tag, True
+        except Exception as err:
+            if not has_normal:
+                raise
+            getLogger(__name__).warning(
+                "イベント優先タグでのランダム選出に失敗したため通常タグへフォールバックします: %s",
+                err,
+            )
+            video_id, matched_tag = randomSelection(
+                clean_normal_tags,
+                session,
+                ngTags,
+                cooldownVideos,
+                categoryTags=categoryTags,
+                genreTags=genreTags,
+                exactTags=clean_normal_exact_tags,
+                ngTagsExact=ngTagsExact,
+            )
+            return video_id, matched_tag, False
+
+    try:
+        video_id, matched_tag = randomSelection(
+            clean_normal_tags,
+            session,
+            ngTags,
+            cooldownVideos,
+            categoryTags=categoryTags,
+            genreTags=genreTags,
+            exactTags=clean_normal_exact_tags,
+            ngTagsExact=ngTagsExact,
+        )
+        return video_id, matched_tag, False
+    except Exception as err:
+        if has_event and prob > 0:
+            getLogger(__name__).warning(
+                "通常タグでのランダム選出に失敗したためイベント優先タグへフォールバックします: %s",
+                err,
+            )
+            video_id, matched_tag = randomSelection(
+                clean_event_tags,
+                session,
+                ngTags,
+                cooldownVideos,
+                categoryTags=categoryTags,
+                genreTags=genreTags,
+                exactTags=clean_event_exact_tags,
+                ngTagsExact=ngTagsExact,
+            )
+            return video_id, matched_tag, True
+        raise
+
+
 @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".selectNewArrivals"))
 def selectNewArrivals(tags: List[str], session: Session, limit: int, ngTags: set, cooldownVideos: set = None, categoryTags: List[str] = None, genreTags: List[str] = None, exactTags: List[str] = None, ngTagsExact: set = None, maxAgeHours: int = 24) -> List[str]:
     """新着動画を指定数 (limit) 抽出します。"""
