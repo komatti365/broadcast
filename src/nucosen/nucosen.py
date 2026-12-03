@@ -714,6 +714,35 @@ def _get_existing_quote(live_id, session, is_fresh_frame, logger):
     return quote.getCurrent(live_id, session)
 
 
+def _should_skip_live_frame(live_id: str, session, logger) -> bool:
+    if not live.isBotManagedLive(live_id, session):
+        logger.info("配信枠 (%s) はBot管理外の配信のため、操作をスキップして待機します。", live_id)
+        return True
+    start_time = live.getStartTime(live_id, session)
+    if live.is_blackout_time(start_time):
+        logger.info(
+            "配信枠 (%s) は放送休止期間中の枠 (%s) のため、操作をスキップして待機します。",
+            live_id,
+            live.format_local_datetime(start_time),
+        )
+        return True
+    return False
+
+
+def _build_reservation_mismatch_message(
+    next_id: str,
+    expected_start: datetime | None,
+    actual_start: datetime,
+) -> str:
+    expected_text = live.format_local_datetime(expected_start)
+    actual_text = live.format_local_datetime(actual_start)
+    return (
+        f"スケジュールと予約済み次枠({next_id})が異なります。"
+        f"予定: {expected_text} / 予約済み: {actual_text}。"
+        "配信サイト側で手動取消し・変更してください。"
+    )
+
+
 def start_reservation_monitor(
     session,
     config,
@@ -742,7 +771,6 @@ def start_reservation_monitor(
                 auto_reserved_ids.update(cleaned)
         else:
             auto_reserved_ids.update(cleaned)
-
     def monitor_loop():
         monitor_logger = getLogger(__name__ + ".reservation_monitor")
         monitor_logger.info("次枠予約監視スレッドを開始しました (確認間隔: 15秒)")
@@ -765,9 +793,15 @@ def start_reservation_monitor(
                     time.sleep(15)
                     continue
 
+                if not live.isBotManagedLive(current_id, session):
+                    reserved_for_current = None
+                    last_mismatch = None
+                    time.sleep(15)
+                    continue
+
                 if next_id is not None:
                     reserved_for_current = None
-                    if _is_auto_reserved(next_id):
+                    if _is_auto_reserved(next_id) or not live.isBotManagedLive(next_id, session):
                         last_mismatch = None
                         time.sleep(15)
                         continue
@@ -787,16 +821,8 @@ def start_reservation_monitor(
                     if actual_start not in (expected_start_no_lead, expected_start_with_lead):
                         mismatch = (current_id, next_id, expected_start_no_lead, actual_start)
                         if mismatch != last_mismatch:
-                            expected_text = (
-                                expected_start_no_lead.strftime("%Y-%m-%d %H:%M UTC")
-                                if expected_start_no_lead is not None
-                                else "予定なし"
-                            )
-                            actual_text = actual_start.strftime("%Y-%m-%d %H:%M UTC")
-                            message = (
-                                "スケジュールと予約済み次枠が異なります。"
-                                f"予定: {expected_text} / 予約済み: {actual_text}。"
-                                "配信サイト側で手動取消し・変更してください。"
+                            message = _build_reservation_mismatch_message(
+                                next_id, expected_start_no_lead, actual_start
                             )
                             try:
                                 live.showMessage(current_id, message, session)
@@ -1018,6 +1044,9 @@ def run():
                     liveIDs = live.getLives(session)
                     if liveIDs[0] != previous_live_id:
                         break
+            if liveIDs[0] is not None and _should_skip_live_frame(liveIDs[0], session, logger):
+                clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                continue
             if liveIDs[0] is None:
                 if liveIDs[1] is None:
                     logger.warning("W0L 枠未検出")
@@ -1049,6 +1078,9 @@ def run():
                 nextLive: str | None = liveIDs[0] or liveIDs[1]
                 if nextLive is None:
                     raise Exception("V10 予約確認エラー")
+                if _should_skip_live_frame(nextLive, session, logger):
+                    clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                    continue
                 nextLiveBegin = live.getStartTime(nextLive, session)
                 clock.waitUntil(nextLiveBegin)
                 is_fresh_frame = True
@@ -1069,6 +1101,9 @@ def run():
                 else:
                     logger.info("自動枠取りは無効です。次枠の予約はスキップします。")
 
+            if liveIDs[0] is None or _should_skip_live_frame(liveIDs[0], session, logger):
+                clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                continue
             if previous_live_id is not None and liveIDs[0] is not None and liveIDs[0] != previous_live_id:
                 is_fresh_frame = True
             logger.info("現枠: {0}, 次枠: {1}".format(liveIDs[0], liveIDs[1]))
@@ -1082,9 +1117,9 @@ def run():
                     database.clearNowPlaying()
                 elif currentQuote == get_specific_video_ids()[CLOSING]:
                     logger.info("エンディング動画の引用を検知しました")
-                    if liveIDs[1] is None:
+                    if liveIDs[1] is None or _should_skip_live_frame(liveIDs[1], session, logger):
                         logger.info(
-                            "次枠が未予約のため、自動枠取りは行いません。現在の枠終了まで待機します。"
+                            "次枠が未予約またはBot管理外・休止期間のため、現在の枠終了まで待機します。"
                         )
                         clock.waitUntil(currentLiveEnd)
                         database.clearNowPlaying()

@@ -88,6 +88,7 @@ _WEEKDAY_MAP = {
     "sun": 6, "6": 6, "日": 6,
 }
 RESERVE_BEFORE_END_MINUTES = 10
+BOT_LIVE_DESCRIPTION_MARKER = "Powered by STSen"
 
 
 class NoReservationSlotError(RuntimeError):
@@ -97,6 +98,20 @@ class NoReservationSlotError(RuntimeError):
 def _get_reserve_tz() -> timezone:
     offset_hours = max(-12, min(14, _get_conf_int("RESERVE_TIMEZONE_OFFSET", 9)))
     return timezone(timedelta(hours=offset_hours))
+
+
+def format_local_datetime(dt: Optional[datetime]) -> str:
+    if dt is None:
+        return "予定なし"
+    offset_hours = max(-12, min(14, _get_conf_int("RESERVE_TIMEZONE_OFFSET", 9)))
+    local_dt = dt.astimezone(timezone(timedelta(hours=offset_hours)))
+    if offset_hours == 9:
+        tz_label = "JST"
+    elif offset_hours == 0:
+        tz_label = "UTC"
+    else:
+        tz_label = f"UTC{offset_hours:+d}"
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M')} {tz_label}"
 
 
 def parse_reserve_weekdays() -> set[int]:
@@ -179,6 +194,14 @@ def parse_reserve_blackout_periods() -> List[Tuple[date, date]]:
 
 def _is_blackout_date(target_date: date, periods: List[Tuple[date, date]]) -> bool:
     return any(start <= target_date <= end for start, end in periods)
+
+
+def is_blackout_time(target_time: Optional[datetime] = None) -> bool:
+    """Return whether target_time falls on a blackout date in the configured reserve timezone."""
+    tz = _get_reserve_tz()
+    base_time = datetime.now(timezone.utc) if target_time is None else target_time.astimezone(timezone.utc)
+    local_date = base_time.astimezone(tz).date()
+    return _is_blackout_date(local_date, parse_reserve_blackout_periods())
 
 
 @dataclass(frozen=True)
@@ -909,3 +932,32 @@ def getEndTime(liveId: str, session: Session) -> datetime:
     result = response.json()
     beginUnixTime = int(result["data"]["endAt"])
     return datetime.fromtimestamp(beginUnixTime, timezone.utc)
+
+
+@retry(
+    NetworkErrors,
+    tries=5,
+    delay=1,
+    backoff=2,
+    logger=getLogger(__name__ + ".getProgramInfo"),
+)
+def getProgramInfo(liveId: str, session: Session) -> Optional[Dict[str, Any]]:
+    url = "https://live2.nicovideo.jp/unama/watch/{0}/programinfo".format(liveId)
+    header = {"User-Agent": UserAgent}
+    response = get(url, headers=header, cookies=session.cookie)
+    if response.status_code == 401:
+        session.login()
+        raise ReLoggedIn("L06 ログインセッション更新")
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    data = response.json().get("data")
+    return data if isinstance(data, dict) else None
+
+
+def isBotManagedLive(liveId: str, session: Session) -> bool:
+    info = getProgramInfo(liveId, session)
+    if info is None:
+        return False
+    description = str(info.get("description") or "")
+    return BOT_LIVE_DESCRIPTION_MARKER in description
