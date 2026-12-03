@@ -142,3 +142,6 @@ test.py
 
 #hidedocs
 oauth_api.md
+
+# Local AI agent instructions (private infra info)
+AGENTS.md
