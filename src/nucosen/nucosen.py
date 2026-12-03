@@ -217,6 +217,29 @@ class EventPickupCoordinator:
         if config is not None:
             _send_logging_discord_message(config, message, logger)
 
+    def _publish_public_event(
+        self,
+        database,
+        action: str,
+        event_pickup: live.EventPickupConfig,
+        message: str,
+        logger,
+    ) -> None:
+        if database is None or not hasattr(database, "publishPublicNotificationAsync"):
+            return
+        try:
+            payload = {
+                "action": action,
+                "event_name": event_pickup.event_name or "",
+                "slot_key": event_pickup.slot_key,
+                "probability": event_pickup.probability,
+                "tags": list(event_pickup.tags),
+                "exact_tags": list(event_pickup.exact_tags),
+            }
+            database.publishPublicNotificationAsync("event_pickup", message, payload)
+        except Exception as err:
+            logger.warning("イベントピックアップ公開通知の記録に失敗しました: %s", err)
+
     def _dispatch_live_message(self, message: str, live_id: str | None, session, logger) -> None:
         if live_id and session is not None:
             try:
@@ -279,6 +302,7 @@ class EventPickupCoordinator:
                 if previous is not None:
                     end_msg = _build_event_pickup_end_message(previous)
                     self._dispatch_discord(end_msg, config, notify_discord, log)
+                    self._publish_public_event(database, "end", previous, end_msg, log)
                     self._dispatch_live_message(end_msg, live_id, session, log)
                 self._stop_new_arrival_pickup_if_active(database, config, log)
                 self._clear_non_priority_queue(database, wake_preloader, log)
@@ -291,6 +315,7 @@ class EventPickupCoordinator:
                     _format_event_pickup_tags_summary(active_event),
                 )
                 self._dispatch_discord(start_msg, config, notify_discord, log)
+                self._publish_public_event(database, "start", active_event, start_msg, log)
                 self._dispatch_live_message(start_msg, live_id, session, log)
             elif active_event is not None and previous is not None and (
                 previous.tags != active_event.tags
@@ -307,12 +332,14 @@ class EventPickupCoordinator:
                 )
                 log.info(update_msg)
                 self._dispatch_discord(update_msg, config, notify_discord, log)
+                self._publish_public_event(database, "update", active_event, update_msg, log)
             elif active_event is None and previous is not None:
                 self.current_event = None
                 self._clear_non_priority_queue(database, wake_preloader, log)
                 end_msg = _build_event_pickup_end_message(previous)
                 log.info("イベントピックアップモードを終了しました: %s", previous.event_name or previous.slot_key)
                 self._dispatch_discord(end_msg, config, notify_discord, log)
+                self._publish_public_event(database, "end", previous, end_msg, log)
                 self._dispatch_live_message(end_msg, live_id, session, log)
 
             if live_id and session is not None and self._pending_live_messages:
@@ -691,7 +718,7 @@ def start_settings_reloader(database, settings_keys, config, logger, on_settings
     return t
 
 
-def _notify_reserved_slots(current_id, reserved_live_ids, session, logger):
+def _notify_reserved_slots(current_id, reserved_live_ids, session, logger, database=None):
     notified_ids = set()
     for next_live_id in reserved_live_ids:
         if not isinstance(next_live_id, str):
@@ -705,6 +732,15 @@ def _notify_reserved_slots(current_id, reserved_live_ids, session, logger):
             live.showMessage(current_id, message, session)
         except live.NetworkErrors + (RuntimeError, ValueError) as err:
             logger.error("予約完了後の運営コメント通知に失敗しました: %s", err)
+        if database is not None and hasattr(database, "publishPublicNotificationAsync"):
+            try:
+                database.publishPublicNotificationAsync(
+                    "live_status",
+                    message,
+                    {"action": "reserved", "live_id": cleaned_id, "current_live_id": current_id},
+                )
+            except Exception as err:
+                logger.warning("予約完了後の公開通知記録に失敗しました: %s", err)
 
 
 def _get_existing_quote(live_id, session, is_fresh_frame, logger):
@@ -750,6 +786,7 @@ def start_reservation_monitor(
     logger,
     auto_reserved_ids: set[str] | None = None,
     auto_reserved_lock: threading.Lock | None = None,
+    database=None,
 ):
     """Reserve the next slot before the current live ends."""
     def _is_auto_reserved(live_id: str) -> bool:
@@ -858,7 +895,7 @@ def start_reservation_monitor(
                         reserved_for_current = current_id
                         _record_auto_reserved(reserved_live_ids)
                         _notify_reserved_slots(
-                            current_id, reserved_live_ids, session, monitor_logger
+                            current_id, reserved_live_ids, session, monitor_logger, database=database
                         )
                 time.sleep(15)
             except live.NetworkErrors + (ValueError, RuntimeError) as err:
@@ -1027,6 +1064,7 @@ def run():
             logger,
             auto_reserved_ids=auto_reserved_ids,
             auto_reserved_lock=auto_reserved_lock,
+            database=database,
         )
 
         comment_request_stop = None
@@ -1168,6 +1206,7 @@ def run():
                     pending_reservation_notifications,
                     session,
                     logger,
+                    database=database,
                 )
                 pending_reservation_notifications.clear()
             logger.info("放送の準備が整いました: {0}".format(currentLiveId))
@@ -1566,6 +1605,11 @@ def run():
                                 _send_discord_notification(webhook, reject_msg_discord)
                             except Exception as err:
                                 logger.warning("スキップ通知のDiscord送信に失敗しました: %s", err)
+                        database.publishPublicNotificationAsync(
+                            "request_skip",
+                            reject_msg_discord,
+                            {"videoId": nextVideoId, "live_id": currentLiveId, "reason": "unquotable_or_ng"},
+                        )
 
                     continue
                 opening_fallback_unquotable = False
@@ -1589,16 +1633,24 @@ def run():
                     except Exception as err:
                         logger.warning("エンディング動画の引用開始に失敗しました: %s", err)
                     database.clearNowPlaying()
+                    closing_msg = (
+                        config("NUCOSEN_CLOSING_MESSAGE")
+                        or "この枠の放送は終了しました。\nご視聴ありがとうございました。"
+                    )
                     try:
                         live.showMessage(
                             currentLiveId,
-                            config("NUCOSEN_CLOSING_MESSAGE") or
-                            "この枠の放送は終了しました。\nご視聴ありがとうございました。",
+                            closing_msg,
                             session, permanent=True)
                     except sessionCookie.AuthenticationError:
                         raise
                     except Exception as err:
                         logger.warning("エンディングメッセージの送信に失敗しました: %s", err)
+                    database.publishPublicNotificationAsync(
+                        "live_status",
+                        closing_msg,
+                        {"action": "closing", "live_id": currentLiveId},
+                    )
                     clock.waitUntil(currentLiveEnd)
                     break
                 # --- 新着ピックアップモード制御 ---
@@ -1692,6 +1744,11 @@ def run():
                                 raise
                             except Exception as notify_err:
                                 logger.warning("新着ピックアップ開始通知の送信に失敗しました: %s", notify_err)
+                            database.publishPublicNotificationAsync(
+                                "pickup",
+                                start_msg,
+                                {"action": "start", "live_id": currentLiveId},
+                            )
                         except sessionCookie.AuthenticationError:
                             raise
                         except Exception as e:
@@ -1731,6 +1788,11 @@ def run():
                                 raise
                             except Exception as notify_err:
                                 logger.warning("新着ピックアップ終了通知の送信に失敗しました: %s", notify_err)
+                            database.publishPublicNotificationAsync(
+                                "pickup",
+                                end_msg,
+                                {"action": "end", "live_id": currentLiveId},
+                            )
 
                             with pickup_transition_lock:
                                 # バックアップした通常キューを復元
@@ -1803,6 +1865,30 @@ def run():
                             logger.warning("Discord動画情報送信に失敗しました: %s", err)
                     else:
                         logger.warning("DISCORD_ON_VIDEOINFO が有効ですが、DISCORD_VIDEOINFO_WEBHOOK または LOGGING_DISCORD_WEBHOOK が設定されていません。")
+
+                try:
+                    detail = _ensure_video_detail()
+                    public_video_msg = _build_video_info_message(
+                        config("DISCORD_VIDEOINFO_TEXT", default="再生中:{title}\nhttps://nico.ms/{id} #{id}\n再生時間:{length} 再生数:{view} コメント:{comment} マイリスト:{mylist}"),
+                        detail,
+                    )
+                    video_payload = {
+                        "id": detail.get("id", nextVideoId),
+                        "title": detail.get("title", ""),
+                        "length": detail.get("length", ""),
+                        "view_counter": detail.get("view_counter", 0),
+                        "comment_num": detail.get("comment_num", 0),
+                        "mylist_counter": detail.get("mylist_counter", 0),
+                        "description": detail.get("description", ""),
+                        "user_nickname": detail.get("user_nickname", ""),
+                        "thumbnail_url": detail.get("thumbnail_url", ""),
+                        "url": f"https://nico.ms/{detail.get('id', nextVideoId)}",
+                        "live_id": currentLiveId,
+                        "is_request": bool(is_requested),
+                    }
+                    database.publishPublicNotificationAsync("videoinfo", public_video_msg, video_payload)
+                except Exception as err:
+                    logger.warning("公開動画情報通知の記録に失敗しました: %s", err)
 
                 if config_bool("BROADCASTER_ON_VIDEOINFO", default=False):
                     try:

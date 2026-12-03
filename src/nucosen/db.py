@@ -17,6 +17,7 @@ You should have received a copy of the GNU Affero General Public License
 along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+import json
 import random
 from logging import getLogger
 from os import getcwd
@@ -77,6 +78,17 @@ class RestDbIo(object):
         if not backupQueueUrl:
             backupQueueUrl = sub(r"/queue/?$", "/backup_queue", str(queueUrl))
 
+        rawBotNotificationsUrl = config("BOT_NOTIFICATIONS_URL", default=None)
+        if rawBotNotificationsUrl is None:
+            derived = sub(r"/queue/?$", "/bot_notifications", str(queueUrl))
+            botNotificationsUrl = derived if derived != str(queueUrl) else None
+        else:
+            stripped = str(rawBotNotificationsUrl).strip()
+            if stripped.lower() in ("", "none", "disabled", "false"):
+                botNotificationsUrl = None
+            else:
+                botNotificationsUrl = stripped
+
         # 防御的バリデーション: 自動生成されたURLが本番キューURLと同一になっていないかチェック
         if str(pickupQueueUrl) == str(queueUrl):
             raise Exception("V0E 環境変数エラー: PICKUP_QUEUE_URL が本番キューURLと同一です。カスタムコレクション名を使用している場合は、個別に環境変数 PICKUP_QUEUE_URL を指定してください。")
@@ -90,6 +102,10 @@ class RestDbIo(object):
         self.__nowplayingUrl = config("NOWPLAYING_URL", default=None)
         self.__pickupQueueUrl = str(pickupQueueUrl)
         self.__backupQueueUrl = str(backupQueueUrl)
+        self.__botNotificationsUrl = botNotificationsUrl
+        self.__botNotificationsUnsupported = False
+        self.__botNotificationPublishCount = 0
+        self.__botNotificationLock = Lock()
         self.__header = header
         self.__commentRequestNumbers: Dict[str, List[Tuple[str, int]]] = {}
         self.__commentRequestNumbersLock = Lock()
@@ -504,6 +520,85 @@ class RestDbIo(object):
             item,
             is_request=is_request,
             tags_validated=tags_validated,
+        )
+        future.add_done_callback(self._async_callback)
+
+    def publishPublicNotification(
+        self,
+        event_type: str,
+        message: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """一般向け通知イベントを bot_notifications コレクションへ記録する。"""
+        if not self.__botNotificationsUrl or self.__botNotificationsUnsupported:
+            return False
+
+        body: Dict[str, Any] = {
+            "eventType": str(event_type)[:64],
+            "message": str(message),
+            "payload": json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+        }
+        try:
+            resp = post(
+                self.__botNotificationsUrl,
+                json=body,
+                headers=self.__header,
+                timeout=10,
+            )
+            if resp.status_code == 404:
+                self.__botNotificationsUnsupported = True
+                getLogger(__name__).info(
+                    "bot_notifications エンドポイントが存在しないため、公開通知のDB記録を無効化します。"
+                )
+                return False
+            resp.raise_for_status()
+
+            should_prune_upto: Optional[int] = None
+            with self.__botNotificationLock:
+                self.__botNotificationPublishCount += 1
+                if self.__botNotificationPublishCount % 20 == 0:
+                    try:
+                        data = resp.json()
+                        raw_id = (
+                            data[0].get("_id")
+                            if isinstance(data, list) and data
+                            else (data.get("_id") if isinstance(data, dict) else None)
+                        )
+                        if raw_id is not None and str(raw_id).isdigit() and int(str(raw_id)) > 200:
+                            should_prune_upto = int(str(raw_id)) - 200
+                    except Exception:
+                        should_prune_upto = None
+
+            if should_prune_upto is not None:
+                try:
+                    prune_query = json.dumps({"_id": {"$lte": should_prune_upto}})
+                    delete(
+                        f"{self.__botNotificationsUrl}/*?q={prune_query}",
+                        headers=self.__header,
+                        timeout=10,
+                    )
+                except Exception as prune_err:
+                    getLogger(__name__).debug("bot_notifications の古い通知クリーンアップに失敗: %s", prune_err)
+
+            return True
+        except Exception as err:
+            getLogger(__name__).warning("公開通知のDB記録に失敗しました (%s): %s", event_type, err)
+            return False
+
+    def publishPublicNotificationAsync(
+        self,
+        event_type: str,
+        message: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """非同期で一般向け通知イベントをDBへ記録する。"""
+        if not self.__botNotificationsUrl or self.__botNotificationsUnsupported:
+            return
+        future = self._executor.submit(
+            self.publishPublicNotification,
+            event_type,
+            message,
+            payload,
         )
         future.add_done_callback(self._async_callback)
 
