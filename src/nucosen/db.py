@@ -692,18 +692,15 @@ class RestDbIo(object):
         delete_queue_resp.raise_for_status()
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".restoreBackupQueue"))
-    def restoreBackupQueue(self):
+    def restoreBackupQueue(self, *, clear_non_priority_if_empty: bool = False):
         """backup_queue テーブルの内容を queue テーブルに戻し、backup_queue を空にします。"""
         # 1. バックアップされているキューの取得
         get_backup_resp = get(self.__backupQueueUrl + '?h={"$orderby": {"_id": 1}}', headers=self.__header, timeout=DEFAULT_TIMEOUT)
         get_backup_resp.raise_for_status()
         backups = get_backup_resp.json()
 
-        if not backups:
-            return
-
         payload = []
-        for b in backups:
+        for b in (backups or []):
             video_id = b.get("videoId")
             if not video_id:
                 continue
@@ -722,11 +719,12 @@ class RestDbIo(object):
             payload.append(data)
 
         if not payload:
+            if clear_non_priority_if_empty:
+                self.clearNonPriorityQueue()
             return
 
-        # 2. queue テーブルをクリアしてバックアップを書き戻す
-        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
-        delete_queue_resp.raise_for_status()
+        # 2. 優先リクエストを残しつつ非優先キューをクリアしてバックアップを書き戻す
+        self.clearNonPriorityQueue()
 
         post_queue_resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         post_queue_resp.raise_for_status()

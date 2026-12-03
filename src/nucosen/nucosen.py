@@ -19,12 +19,14 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import collections
+import json
 import os
 import re
 import sys
-import collections
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from os import getcwd
@@ -60,10 +62,176 @@ _SETTINGS_KEYS = {
     "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
     "MINOR_MIN_VIEW", "MINOR_MIN_MYLIST", "MINOR_MIN_LIKE",
     "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
-    "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE"
+    "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE",
+    "PICKUP_AUTO_STATE",
 }
+PICKUP_AUTO_STATE_KEY = "PICKUP_AUTO_STATE"
 _REQUIRED_SETTINGS = {"LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS"}
 _SENSITIVE_SETTINGS = {"DISCORD_VIDEOINFO_WEBHOOK"}
+
+
+def _is_truthy(value: object) -> bool:
+    return str(value).strip().lower() in ("true", "1", "t", "y", "yes")
+
+
+@dataclass(frozen=True)
+class PickupAutoState:
+    """Persistent state for scheduled new-arrival pickup mode."""
+
+    active: bool = False
+    slot_key: str | None = None
+    slot_index: int | None = None
+    end_at: datetime | None = None
+    last_started_slot_key: str | None = None
+    last_started_slot_index: int | None = None
+
+    def to_json(self) -> str:
+        payload = {
+            "active": self.active,
+            "slot_key": self.slot_key,
+            "slot_index": self.slot_index,
+            "end_at": (
+                self.end_at.astimezone(timezone.utc).isoformat()
+                if self.end_at is not None
+                else None
+            ),
+            "last_started_slot_key": self.last_started_slot_key,
+            "last_started_slot_index": self.last_started_slot_index,
+        }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, raw: str | None, logger=None) -> "PickupAutoState":
+        if not raw or not str(raw).strip():
+            return cls()
+        try:
+            data = json.loads(raw)
+        except Exception as err:
+            if logger is not None:
+                logger.warning("PICKUP_AUTO_STATE の解析に失敗しました: %s", err)
+            return cls()
+        if not isinstance(data, dict):
+            if logger is not None:
+                logger.warning("PICKUP_AUTO_STATE の形式が不正です")
+            return cls()
+
+        def _opt_str(val: object) -> str | None:
+            if isinstance(val, str):
+                cleaned = val.strip()
+                return cleaned or None
+            return None
+
+        def _opt_int(val: object) -> int | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        end_at = None
+        end_raw = _opt_str(data.get("end_at"))
+        if end_raw:
+            try:
+                parsed = datetime.fromisoformat(end_raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                else:
+                    parsed = parsed.astimezone(timezone.utc)
+                end_at = parsed
+            except ValueError:
+                if logger is not None:
+                    logger.warning("PICKUP_AUTO_STATE.end_at の解析に失敗しました: %s", end_raw)
+
+        return cls(
+            active=bool(data.get("active", False)),
+            slot_key=_opt_str(data.get("slot_key")),
+            slot_index=_opt_int(data.get("slot_index")),
+            end_at=end_at,
+            last_started_slot_key=_opt_str(data.get("last_started_slot_key")),
+            last_started_slot_index=_opt_int(data.get("last_started_slot_index")),
+        )
+
+
+def get_pickup_slots(
+    config,
+    now: datetime | None = None,
+    logger=None,
+) -> list[tuple[datetime, datetime, int, str]]:
+    """PICKUP_START_TIME と PICKUP_END_TIME から本日（または跨ぎ）の複数の時間枠（UTC）のリストを生成します。"""
+    starts = [s.strip() for s in config("PICKUP_START_TIME", default="19:00").split(",") if s.strip()]
+    ends = [e.strip() for e in config("PICKUP_END_TIME", default="21:00").split(",") if e.strip()]
+
+    if len(starts) != len(ends) and logger is not None:
+        logger.warning(
+            "設定エラー: PICKUP_START_TIME (要素数 %d) と PICKUP_END_TIME (要素数 %d) の数が一致しません。短い方に合わせて処理されます。",
+            len(starts),
+            len(ends),
+        )
+
+    slots: list[tuple[datetime, datetime, int, str]] = []
+    jst = timezone(timedelta(hours=9))
+    now_jst = now.astimezone(jst) if now is not None else datetime.now(jst)
+
+    for idx, (s_str, e_str) in enumerate(zip(starts, ends)):
+        try:
+            s_h, s_m = map(int, s_str.split(":"))
+            e_h, e_m = map(int, e_str.split(":"))
+            start_jst = now_jst.replace(hour=s_h, minute=s_m, second=0, microsecond=0)
+            end_jst = now_jst.replace(hour=e_h, minute=e_m, second=0, microsecond=0)
+        except Exception:
+            continue
+
+        if end_jst < start_jst:
+            end_jst += timedelta(days=1)
+
+        slot_key = start_jst.strftime("%Y-%m-%d")
+        slots.append((start_jst.astimezone(timezone.utc), end_jst.astimezone(timezone.utc), idx, slot_key))
+
+        # 前日開始のスロット（日またぎ対応）
+        start_prev = start_jst - timedelta(days=1)
+        end_prev = end_jst - timedelta(days=1)
+        prev_key = start_prev.strftime("%Y-%m-%d")
+        slots.append((start_prev.astimezone(timezone.utc), end_prev.astimezone(timezone.utc), idx, prev_key))
+
+    return slots
+
+
+def resolve_active_auto_pickup_end(
+    state: PickupAutoState,
+    config,
+    now_utc: datetime,
+    logger=None,
+) -> datetime | None:
+    """Resolve the current effective end time for an active auto-started pickup slot."""
+    if not state.active:
+        return None
+
+    starts = [s.strip() for s in config("PICKUP_START_TIME", default="19:00").split(",") if s.strip()]
+    ends = [e.strip() for e in config("PICKUP_END_TIME", default="21:00").split(",") if e.strip()]
+    pairs = list(zip(starts, ends))
+
+    if state.slot_index is None or state.slot_index < 0 or state.slot_index >= len(pairs):
+        return now_utc
+
+    s_str, e_str = pairs[state.slot_index]
+    try:
+        s_h, s_m = map(int, s_str.split(":"))
+        e_h, e_m = map(int, e_str.split(":"))
+        if not state.slot_key:
+            raise ValueError("missing slot_key")
+        base_date = datetime.strptime(state.slot_key, "%Y-%m-%d")
+        jst = timezone(timedelta(hours=9))
+        start_jst = datetime(base_date.year, base_date.month, base_date.day, s_h, s_m, tzinfo=jst)
+        end_jst = datetime(base_date.year, base_date.month, base_date.day, e_h, e_m, tzinfo=jst)
+    except Exception as err:
+        if logger is not None:
+            logger.warning("実行中のピックアップ終了時刻再計算に失敗しました: %s", err)
+        return state.end_at if state.end_at is not None else now_utc
+
+    if end_jst < start_jst:
+        end_jst += timedelta(days=1)
+    return end_jst.astimezone(timezone.utc)
 
 
 class CooldownStore:
@@ -195,13 +363,385 @@ def _send_logging_discord_message(config, message: str, logger) -> None:
         logger.warning("イベントピックアップ通知のDiscord送信に失敗しました: %s", err)
 
 
+class NewArrivalPickupCoordinator:
+    """新着ピックアップモードの自動開始・終了・手動OFF復元・DB永続化を管理する。"""
+
+    def __init__(
+        self,
+        config=None,
+        pickup_transition_lock: threading.Lock | None = None,
+    ) -> None:
+        self._lock = pickup_transition_lock or threading.Lock()
+        if config is not None:
+            raw_state = str(config(PICKUP_AUTO_STATE_KEY, default=""))
+            self._state = PickupAutoState.from_json(raw_state)
+            self._last_raw_state = raw_state
+            self._last_observed_active = _is_truthy(config("PICKUP_MODE_ACTIVE", default="False"))
+        else:
+            self._state = PickupAutoState()
+            self._last_raw_state = ""
+            self._last_observed_active = False
+        self._pending_db_stop: dict[str, str] | None = None
+
+    def should_ignore_db_setting(self, key: str) -> bool:
+        with self._lock:
+            return self._pending_db_stop is not None and key in self._pending_db_stop
+
+    def flush_pending_db_stop(self, database, logger=None) -> bool:
+        log = logger or getLogger(__name__ + ".pickup")
+        with self._lock:
+            if self._pending_db_stop is None:
+                return True
+            pending = dict(self._pending_db_stop)
+        try:
+            database.publish_settings(pending)
+        except Exception as err:
+            log.warning("保留中の新着ピックアップ停止状態のDB反映に失敗しました: %s", err)
+            return False
+        with self._lock:
+            if self._pending_db_stop == pending:
+                self._pending_db_stop = None
+        return True
+
+    def _persist_settings_locked(
+        self,
+        database,
+        updates: dict[str, str],
+        *,
+        is_stop: bool,
+        logger,
+    ) -> None:
+        for k, v in updates.items():
+            os.environ[k] = v
+        if database is None:
+            if is_stop:
+                self._pending_db_stop = None
+            return
+        try:
+            database.publish_settings(updates)
+            if is_stop:
+                self._pending_db_stop = None
+        except Exception as err:
+            logger.error("DB設定の更新に失敗しました (%s): %s", list(updates.keys()), err)
+            if is_stop:
+                self._pending_db_stop = dict(updates)
+            else:
+                raise
+
+    def _refresh_state_from_config_locked(self, config, logger) -> None:
+        if config is None or self._pending_db_stop is not None:
+            return
+        raw_state = str(config(PICKUP_AUTO_STATE_KEY, default=""))
+        if raw_state != self._last_raw_state:
+            self._state = PickupAutoState.from_json(raw_state, logger=logger)
+            self._last_raw_state = raw_state
+
+    def _restore_queue_for_stop(self, database, logger) -> None:
+        if database is None:
+            return
+        try:
+            database.restoreBackupQueue(clear_non_priority_if_empty=True)
+        except Exception as err:
+            logger.error("新着ピックアップ終了時のキュー復元に失敗しました: %s", err)
+
+    def _build_inactive_state_locked(
+        self,
+        config,
+        now_utc: datetime,
+        logger,
+        *,
+        infer_active_slot: bool = False,
+    ) -> PickupAutoState:
+        suppress_key = self._state.last_started_slot_key
+        suppress_idx = self._state.last_started_slot_index
+        if self._state.active and self._state.slot_key is not None and self._state.slot_index is not None:
+            suppress_key = self._state.slot_key
+            suppress_idx = self._state.slot_index
+        elif infer_active_slot and config is not None:
+            for slot_start, slot_end, idx, slot_key in get_pickup_slots(config, now=now_utc, logger=logger):
+                if slot_start <= now_utc < slot_end:
+                    suppress_key = slot_key
+                    suppress_idx = idx
+                    break
+        return PickupAutoState(
+            active=False,
+            slot_key=None,
+            slot_index=None,
+            end_at=None,
+            last_started_slot_key=suppress_key,
+            last_started_slot_index=suppress_idx,
+        )
+
+    def _apply_inactive_state_locked(
+        self,
+        database,
+        inactive_state: PickupAutoState,
+        *,
+        include_mode_flag: bool,
+        wake_preloader,
+        logger,
+    ) -> None:
+        serialized = inactive_state.to_json()
+        self._state = inactive_state
+        self._last_raw_state = serialized
+        self._last_observed_active = False
+        updates = {PICKUP_AUTO_STATE_KEY: serialized}
+        if include_mode_flag:
+            updates["PICKUP_MODE_ACTIVE"] = "False"
+        self._persist_settings_locked(database, updates, is_stop=True, logger=logger)
+        if wake_preloader is not None:
+            wake_preloader.set()
+
+    def _publish_pickup_notification(
+        self,
+        database,
+        action: str,
+        message: str,
+        live_id: str | None,
+        session,
+        logger,
+    ) -> None:
+        if live_id and session is not None:
+            try:
+                live.showMessage(live_id, message, session)
+            except sessionCookie.AuthenticationError:
+                raise
+            except Exception as notify_err:
+                logger.warning("新着ピックアップ通知の送信に失敗しました: %s", notify_err)
+        if database is not None and hasattr(database, "publishPublicNotificationAsync"):
+            try:
+                database.publishPublicNotificationAsync(
+                    "pickup",
+                    message,
+                    {"action": action, "live_id": live_id},
+                )
+            except Exception as pub_err:
+                logger.warning("新着ピックアップ公開通知の記録に失敗しました: %s", pub_err)
+
+    def sync(
+        self,
+        *,
+        database,
+        config,
+        now_utc: datetime | None = None,
+        target_end_time: datetime | None = None,
+        live_id: str | None = None,
+        session=None,
+        wake_preloader=None,
+        logger=None,
+    ) -> bool:
+        """新着ピックアップ状態と終了時刻・手動OFF遷移を同期する。同期後のアクティブ状態を返す。"""
+        log = logger or getLogger(__name__ + ".pickup")
+        now_utc = now_utc or datetime.now(timezone.utc)
+        self.flush_pending_db_stop(database, log)
+
+        should_notify_end = False
+        with self._lock:
+            self._refresh_state_from_config_locked(config, log)
+            pickup_active = _is_truthy(config("PICKUP_MODE_ACTIVE", default="False"))
+
+            # 外部（管理画面/DB）から True -> False へ手動変更された場合
+            if self._last_observed_active and not pickup_active:
+                log.info("PICKUP_MODE_ACTIVE の手動停止を検知しました。通常キューへの復元を行います。")
+                self._restore_queue_for_stop(database, log)
+                inactive_state = self._build_inactive_state_locked(
+                    config,
+                    now_utc,
+                    log,
+                    infer_active_slot=True,
+                )
+                self._apply_inactive_state_locked(
+                    database,
+                    inactive_state,
+                    include_mode_flag=True,
+                    wake_preloader=wake_preloader,
+                    logger=log,
+                )
+                return False
+
+            self._last_observed_active = pickup_active
+
+            # 自動開始されたピックアップのみ終了時刻を監視する
+            if pickup_active and self._state.active:
+                effective_end = resolve_active_auto_pickup_end(
+                    self._state, config, now_utc, logger=log
+                )
+                is_end_time_over = effective_end is not None and (
+                    now_utc >= effective_end
+                    or (target_end_time is not None and target_end_time >= effective_end)
+                )
+                if is_end_time_over:
+                    log.info("新着ピックアップモードの終了条件を検知しました。キューの復元を行います。")
+                    self._restore_queue_for_stop(database, log)
+                    inactive_state = self._build_inactive_state_locked(
+                        config,
+                        now_utc,
+                        log,
+                        infer_active_slot=False,
+                    )
+                    self._apply_inactive_state_locked(
+                        database,
+                        inactive_state,
+                        include_mode_flag=True,
+                        wake_preloader=wake_preloader,
+                        logger=log,
+                    )
+                    should_notify_end = True
+                    pickup_active = False
+
+        if should_notify_end:
+            end_msg = (
+                "【運営からのお知らせ】この動画をもちまして「新着ピックアップモード」を終了し、"
+                "通常運用（通常リクエストおよびランダム再生）に戻ります。ご視聴ありがとうございました！"
+            )
+            self._publish_pickup_notification(database, "end", end_msg, live_id, session, log)
+
+        return pickup_active
+
+    def try_start(
+        self,
+        *,
+        database,
+        config,
+        now_utc: datetime | None = None,
+        target_end_time: datetime,
+        is_special: bool,
+        active_event,
+        live_id: str | None,
+        session,
+        logger=None,
+    ) -> bool:
+        """開始条件を満たす場合に新着ピックアップを開始する。開始できたら True を返す。"""
+        log = logger or getLogger(__name__ + ".pickup")
+        if is_special or active_event is not None:
+            return False
+
+        now_utc = now_utc or datetime.now(timezone.utc)
+        pickup_slots = get_pickup_slots(config, now=now_utc, logger=log)
+
+        with self._lock:
+            self._refresh_state_from_config_locked(config, log)
+            if _is_truthy(config("PICKUP_MODE_ACTIVE", default="False")):
+                return False
+
+            active_slot = None
+            active_slot_idx = None
+            active_slot_key = None
+            last_started = (
+                self._state.last_started_slot_key,
+                self._state.last_started_slot_index,
+            )
+
+            for slot_start, slot_end, idx, slot_key in pickup_slots:
+                if now_utc < slot_end and target_end_time >= slot_start:
+                    if last_started != (slot_key, idx):
+                        active_slot = (slot_start, slot_end)
+                        active_slot_idx = idx
+                        active_slot_key = slot_key
+                        break
+
+            if not active_slot or database.getPickupQueueCount() <= 0:
+                return False
+
+            log.info(
+                "新着ピックアップモードの開始条件を検知しました。スロット [%d]: %s 〜 %s",
+                active_slot_idx,
+                active_slot[0],
+                active_slot[1],
+            )
+            prev_state = self._state
+            prev_raw = self._last_raw_state
+            prev_observed = self._last_observed_active
+            backup_done = False
+
+            new_state = PickupAutoState(
+                active=True,
+                slot_key=active_slot_key,
+                slot_index=active_slot_idx,
+                end_at=active_slot[1],
+                last_started_slot_key=active_slot_key,
+                last_started_slot_index=active_slot_idx,
+            )
+            serialized = new_state.to_json()
+
+            try:
+                self._persist_settings_locked(
+                    database,
+                    {"PICKUP_MODE_ACTIVE": "True", PICKUP_AUTO_STATE_KEY: serialized},
+                    is_stop=False,
+                    logger=log,
+                )
+                self._state = new_state
+                self._last_raw_state = serialized
+                self._last_observed_active = True
+                self._pending_db_stop = None
+
+                database.backupCurrentQueue()
+                backup_done = True
+                database.replaceQueueWithPickup()
+            except sessionCookie.AuthenticationError:
+                raise
+            except Exception as e:
+                log.error("新着ピックアップモードの開始処理中に例外が発生しました。ロールバックを実行します: %s", e)
+                if backup_done:
+                    try:
+                        database.restoreBackupQueue(clear_non_priority_if_empty=True)
+                    except Exception as restore_err:
+                        log.critical("ロールバック中のキュー復元に失敗しました: %s", restore_err)
+                else:
+                    log.info("バックアップが未作成のため、ロールバックでのキュー復元はスキップします。")
+
+                self._state = prev_state
+                self._last_raw_state = prev_raw or prev_state.to_json()
+                self._last_observed_active = prev_observed
+                self._persist_settings_locked(
+                    database,
+                    {"PICKUP_MODE_ACTIVE": "False", PICKUP_AUTO_STATE_KEY: prev_state.to_json()},
+                    is_stop=True,
+                    logger=log,
+                )
+                return False
+
+        start_msg = (
+            "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする"
+            "「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
+        )
+        self._publish_pickup_notification(database, "start", start_msg, live_id, session, log)
+        return True
+
+    def stop_for_event_preemption(self, *, database, config, logger=None) -> None:
+        """イベントピックアップ開始に伴う新着ピックアップの割り込み終了を行う。"""
+        log = logger or getLogger(__name__ + ".pickup")
+        now_utc = datetime.now(timezone.utc)
+        with self._lock:
+            self._refresh_state_from_config_locked(config, log)
+            if not _is_truthy(config("PICKUP_MODE_ACTIVE", default="False")):
+                return
+            log.info("イベントピックアップモード開始のため、進行中の新着ピックアップモードを終了します。")
+            self._restore_queue_for_stop(database, log)
+            inactive_state = self._build_inactive_state_locked(
+                config,
+                now_utc,
+                log,
+                infer_active_slot=True,
+            )
+            self._apply_inactive_state_locked(
+                database,
+                inactive_state,
+                include_mode_flag=True,
+                wake_preloader=None,
+                logger=log,
+            )
+
+
 class EventPickupCoordinator:
     """放送カレンダー連動のイベントピックアップ状態遷移・キュー再構築・通知を管理する。"""
 
-    def __init__(self) -> None:
+    def __init__(self, pickup_coordinator: NewArrivalPickupCoordinator | None = None) -> None:
         self._lock = threading.Lock()
         self.current_event: live.EventPickupConfig | None = None
         self._pending_live_messages: list[str] = []
+        self._pickup_coordinator = pickup_coordinator
 
     def get_current_event(self) -> live.EventPickupConfig | None:
         with self._lock:
@@ -252,13 +792,20 @@ class EventPickupCoordinator:
     def _stop_new_arrival_pickup_if_active(self, database, config, logger) -> None:
         if config is None:
             return
+        if self._pickup_coordinator is not None:
+            self._pickup_coordinator.stop_for_event_preemption(
+                database=database,
+                config=config,
+                logger=logger,
+            )
+            return
         is_active = config("PICKUP_MODE_ACTIVE", default="False").lower() in ("true", "1", "t", "y", "yes")
         if not is_active:
             return
         logger.info("イベントピックアップモード開始のため、進行中の新着ピックアップモードを終了します。")
         try:
             if database is not None:
-                database.restoreBackupQueue()
+                database.restoreBackupQueue(clear_non_priority_if_empty=True)
         except Exception as err:
             logger.error("イベント移行時の新着ピックアップバックアップ復元に失敗しました: %s", err)
         try:
@@ -365,6 +912,7 @@ def start_queue_preloader(
     current_live_id_getter=None,
     notify_discord=None,
     pickup_transition_lock: threading.Lock | None = None,
+    pickup_coordinator: NewArrivalPickupCoordinator | None = None,
 ):
     """キューの残り登録数をバックグラウンドスレッドで常に監視・補充する preloader を開始します。"""
     def _get_cooldown_snapshot() -> list[str]:
@@ -402,7 +950,17 @@ def start_queue_preloader(
                     except Exception:
                         active_event = None
 
-                pickup_active = _is_pickup_active()
+                if pickup_coordinator is not None:
+                    pickup_active = pickup_coordinator.sync(
+                        database=database,
+                        config=config,
+                        live_id=live_id_for_notify,
+                        session=session,
+                        wake_preloader=wake_event,
+                        logger=logger,
+                    )
+                else:
+                    pickup_active = _is_pickup_active()
 
                 # QUEUE_PRELOAD_SIZE の動的取得
                 try:
@@ -664,7 +1222,14 @@ def start_pickup_preparer(database, session, config):
     return t
 
 
-def start_settings_reloader(database, settings_keys, config, logger, on_settings_updated=None):
+def start_settings_reloader(
+    database,
+    settings_keys,
+    config,
+    logger,
+    on_settings_updated=None,
+    pickup_coordinator: NewArrivalPickupCoordinator | None = None,
+):
     """DB設定をバックグラウンドスレッドで定期的に再ロードし、環境変数に反映する reloader を開始します。"""
     def reloader_loop():
         reloader_logger = getLogger(__name__ + ".settings_reloader")
@@ -673,28 +1238,40 @@ def start_settings_reloader(database, settings_keys, config, logger, on_settings
         while True:
             time.sleep(60) # 60秒ごとに確認
             try:
+                if pickup_coordinator is not None:
+                    pickup_coordinator.flush_pending_db_stop(database, reloader_logger)
                 latest_settings = database.get_settings()
                 updated_keys = []
-                calendar_updated = False
+                should_wake_preloader = False
                 for key, value in latest_settings.items():
                     if key not in settings_keys:
+                        continue
+                    if pickup_coordinator is not None and pickup_coordinator.should_ignore_db_setting(key):
                         continue
                     if value == "" and key in _REQUIRED_SETTINGS:
                         continue
                     old_val = os.environ.get(key, "")
                     if old_val != value:
                         os.environ[key] = value
-                        if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", "RESERVE_TIMEZONE_OFFSET"):
-                            calendar_updated = True
+                        if key in (
+                            "RESERVE_CALENDAR",
+                            "RESERVE_BLACKOUTS",
+                            "RESERVE_TIMEZONE_OFFSET",
+                            "PICKUP_MODE_ACTIVE",
+                            "PICKUP_START_TIME",
+                            "PICKUP_END_TIME",
+                            PICKUP_AUTO_STATE_KEY,
+                        ):
+                            should_wake_preloader = True
                         if (
                             key in _SENSITIVE_SETTINGS
-                            or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS")
+                            or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", PICKUP_AUTO_STATE_KEY)
                         ):
                             updated_keys.append(f"{key}: updated")
                         else:
                             updated_keys.append(f"{key}: {old_val} -> {value}")
                 if updated_keys:
-                    if calendar_updated and on_settings_updated is not None:
+                    if should_wake_preloader and on_settings_updated is not None:
                         try:
                             on_settings_updated()
                         except Exception as cb_err:
@@ -947,9 +1524,6 @@ def run():
         cooldown_store = CooldownStore(config_int("COOLDOWN_SIZE", 50))
         cooldown_lock = cooldown_store._lock
 
-        # 新着ピックアップの多重開始防止用（日付文字列, スロットインデックス）
-        last_started_slot = (None, None)
-
         def _send_discord_notification(url: str, content: str):
             if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
                 logger.warning("無効なDiscord Webhook URLのため通知をスキップしました")
@@ -1023,8 +1597,22 @@ def run():
         pickup_transition_lock = threading.Lock()
         auto_reserved_ids: set[str] = set()
         auto_reserved_lock = threading.Lock()
-        event_coordinator = EventPickupCoordinator()
+        pickup_coordinator = NewArrivalPickupCoordinator(
+            config=config,
+            pickup_transition_lock=pickup_transition_lock,
+        )
+        event_coordinator = EventPickupCoordinator(pickup_coordinator=pickup_coordinator)
         current_live_id_ref: list[str | None] = [None]
+
+        # 起動時に自動ピックアップ状態の期限超過や手動OFF残りを同期
+        pickup_coordinator.sync(
+            database=database,
+            config=config,
+            live_id=None,
+            session=None,
+            wake_preloader=preloader_wake_event,
+            logger=logger,
+        )
 
         def _notify_event_discord(message: str) -> None:
             webhook = config("LOGGING_DISCORD_WEBHOOK", default="")
@@ -1043,6 +1631,7 @@ def run():
             current_live_id_getter=lambda: current_live_id_ref[0],
             notify_discord=_notify_event_discord,
             pickup_transition_lock=pickup_transition_lock,
+            pickup_coordinator=pickup_coordinator,
         )
 
         # バックグラウンドで新着ピックアップキュー準備スレッドを起動
@@ -1055,6 +1644,7 @@ def run():
             config,
             logger,
             on_settings_updated=preloader_wake_event.set,
+            pickup_coordinator=pickup_coordinator,
         )
 
         start_reservation_monitor(
@@ -1393,7 +1983,6 @@ def run():
 
             is_first_video = (currentQuote is None) and is_fresh_frame
             is_fresh_frame = False
-            active_auto_pickup_end: datetime | None = None
             opening_fallback_unquotable = False
             while True:
                 active_event = event_coordinator.sync(
@@ -1616,9 +2205,22 @@ def run():
                 database.popCommentRequestNumbers(nextVideoId)
                 if datetime.now(timezone.utc) + videoInfo[1] > currentLiveEnd - timedelta(minutes=1):
                     logger.info("引用アボート: 時間内に引用が終了しない見込みです")
+                    was_pickup_active = _is_truthy(config("PICKUP_MODE_ACTIVE", "False"))
+                    pickup_active_after = pickup_coordinator.sync(
+                        database=database,
+                        config=config,
+                        now_utc=datetime.now(timezone.utc),
+                        target_end_time=currentLiveEnd,
+                        live_id=currentLiveId,
+                        session=session,
+                        wake_preloader=preloader_wake_event,
+                        logger=logger,
+                    )
+                    ended_pickup_on_abort = was_pickup_active and not pickup_active_after
                     if (
                         nextVideoId not in get_specific_video_ids()
                         and nextVideoId != config("OPENING_VIDEO_ID")
+                        and not (ended_pickup_on_abort and not is_requested)
                     ):
                         database.priorityEnqueueAsync(
                             nextVideoId,
@@ -1655,161 +2257,31 @@ def run():
                     break
                 # --- 新着ピックアップモード制御 ---
                 is_special = nextVideoId in get_specific_video_ids() or nextVideoId == config("OPENING_VIDEO_ID")
-                pickup_active = config("PICKUP_MODE_ACTIVE", "False").lower() in ("true", "1", "t", "y", "yes")
-                if not pickup_active:
-                    active_auto_pickup_end = None
-
-                def get_pickup_slots() -> list[tuple[datetime, datetime, int]]:
-                    """PICKUP_START_TIME と PICKUP_END_TIME から本日（または跨ぎ）の複数の時間枠（UTC）のリストを生成します。"""
-                    starts = [s.strip() for s in config("PICKUP_START_TIME", default="19:00").split(",") if s.strip()]
-                    ends = [e.strip() for e in config("PICKUP_END_TIME", default="21:00").split(",") if e.strip()]
-                    
-                    if len(starts) != len(ends):
-                        logger.warning(
-                            "設定エラー: PICKUP_START_TIME (要素数 %d) と PICKUP_END_TIME (要素数 %d) の数が一致しません。短い方に合わせて処理されます。",
-                            len(starts), len(ends)
-                        )
-                    
-                    slots = []
-                    
-                    jst = timezone(timedelta(hours=9))
-                    now_jst = datetime.now(jst)
-                    
-                    for idx, (s_str, e_str) in enumerate(zip(starts, ends)):
-                        try:
-                            s_h, s_m = map(int, s_str.split(":"))
-                            e_h, e_m = map(int, e_str.split(":"))
-                        except Exception:
-                            continue
-                        
-                        # 当日開始のスロット
-                        start_jst = now_jst.replace(hour=s_h, minute=s_m, second=0, microsecond=0)
-                        end_jst = now_jst.replace(hour=e_h, minute=e_m, second=0, microsecond=0)
-                        if end_jst < start_jst:
-                            end_jst += timedelta(days=1)
-                            
-                        slots.append((start_jst.astimezone(timezone.utc), end_jst.astimezone(timezone.utc), idx))
-                        
-                        # 前日開始のスロット（日またぎ対応）
-                        start_prev = start_jst - timedelta(days=1)
-                        end_prev = end_jst - timedelta(days=1)
-                        slots.append((start_prev.astimezone(timezone.utc), end_prev.astimezone(timezone.utc), idx))
-                    return slots
-
-                pickup_slots = get_pickup_slots()
                 now_utc = datetime.now(timezone.utc)
                 target_end_time = now_utc + videoInfo[1]
 
-                # 1. 開始判定：「次の引用でピックアップモードのいずれかの開始時刻を超えそうになると」
-                if not pickup_active and not is_special and active_event is None:
-                    active_slot = None
-                    active_slot_idx = None
-                    active_slot_key = None
-
-                    for slot_start, slot_end, idx in pickup_slots:
-                        if now_utc < slot_end and target_end_time >= slot_start:
-                            # スロット開始予定日のローカル日付を一意なキーとして、日付またぎ時の多重開始を防ぐ
-                            slot_start_jst = slot_start.astimezone(timezone(timedelta(hours=9)))
-                            slot_key = slot_start_jst.strftime("%Y-%m-%d")
-                            if last_started_slot != (slot_key, idx):
-                                active_slot = (slot_start, slot_end)
-                                active_slot_idx = idx
-                                active_slot_key = slot_key
-                                break
-                            
-                    if active_slot and database.getPickupQueueCount() > 0:
-                        logger.info("新着ピックアップモードの開始条件を検知しました。スロット [%d]: %s 〜 %s", active_slot_idx, active_slot[0], active_slot[1])
-                        backup_done = False
-                        try:
-                            with pickup_transition_lock:
-                                # 先に開始済みスロットを記録して、多重開始を防ぐ
-                                last_started_slot = (active_slot_key, active_slot_idx)
-
-                                # 先にフラグをアクティブにし、Preloaderによる通常補充との競合を回避
-                                database.publish_settings({"PICKUP_MODE_ACTIVE": "True"})
-                                os.environ["PICKUP_MODE_ACTIVE"] = "True"
-                                pickup_active = True
-
-                                # 現在のキューを退避し、新着ピックアップと入れ替え
-                                database.backupCurrentQueue()
-                                backup_done = True
-                                database.replaceQueueWithPickup()
-                                active_auto_pickup_end = active_slot[1]
-
-                            # 運営コメントで通知
-                            start_msg = "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
-                            try:
-                                live.showMessage(currentLiveId, start_msg, session)
-                            except sessionCookie.AuthenticationError:
-                                raise
-                            except Exception as notify_err:
-                                logger.warning("新着ピックアップ開始通知の送信に失敗しました: %s", notify_err)
-                            database.publishPublicNotificationAsync(
-                                "pickup",
-                                start_msg,
-                                {"action": "start", "live_id": currentLiveId},
-                            )
-                        except sessionCookie.AuthenticationError:
-                            raise
-                        except Exception as e:
-                            logger.error("新着ピックアップモードの開始処理中に例外が発生しました。ロールバックを実行します: %s", e)
-                            # 例外時は記録をリセット
-                            last_started_slot = (None, None)
-                            active_auto_pickup_end = None
-                            if backup_done:
-                                try:
-                                    # バックアップから通常キューを復元（ロールバック）
-                                    database.restoreBackupQueue()
-                                except Exception as restore_err:
-                                    logger.critical("ロールバック中のキュー復元に失敗しました: %s", restore_err)
-                            else:
-                                logger.info("バックアップが未作成のため、ロールバックでのキュー復元はスキップします。")
-                            
-                            # フラグを False に戻す
-                            try:
-                                database.publish_settings({"PICKUP_MODE_ACTIVE": "False"})
-                            except Exception as db_err:
-                                logger.error("ロールバック中のフラグ更新失敗: %s", db_err)
-                            os.environ["PICKUP_MODE_ACTIVE"] = "False"
-                            pickup_active = False
-
-                # 2. 終了判定：自動開始した新着ピックアップのみ、終了時刻で通常運用へ戻す
-                elif pickup_active and not is_special and active_auto_pickup_end is not None:
-                    is_end_time_over = (now_utc >= active_auto_pickup_end) or (target_end_time >= active_auto_pickup_end)
-
-                    if is_end_time_over:
-                        logger.info("新着ピックアップモードの終了条件を検知しました。キューの復元を行います。")
-                        try:
-                            # 運営コメントで通知
-                            end_msg = "【運営からのお知らせ】この動画をもちまして「新着ピックアップモード」を終了し、通常運用（通常リクエストおよびランダム再生）に戻ります。ご視聴ありがとうございました！"
-                            try:
-                                live.showMessage(currentLiveId, end_msg, session)
-                            except sessionCookie.AuthenticationError:
-                                raise
-                            except Exception as notify_err:
-                                logger.warning("新着ピックアップ終了通知の送信に失敗しました: %s", notify_err)
-                            database.publishPublicNotificationAsync(
-                                "pickup",
-                                end_msg,
-                                {"action": "end", "live_id": currentLiveId},
-                            )
-
-                            with pickup_transition_lock:
-                                # バックアップした通常キューを復元
-                                database.restoreBackupQueue()
-                        except sessionCookie.AuthenticationError:
-                            raise
-                        except Exception as e:
-                            logger.error("新着ピックアップモードの終了・キュー復元処理中に例外が発生しました: %s", e)
-                        finally:
-                            active_auto_pickup_end = None
-                            # 例外が発生した場合でも、放送継続を優先するため確実にフラグを False に戻して自動補充を再開する
-                            try:
-                                database.publish_settings({"PICKUP_MODE_ACTIVE": "False"})
-                            except Exception as db_err:
-                                logger.error("DB設定のPICKUP_MODE_ACTIVE更新に失敗しました: %s", db_err)
-                            os.environ["PICKUP_MODE_ACTIVE"] = "False"
-                            pickup_active = False
+                pickup_active = pickup_coordinator.sync(
+                    database=database,
+                    config=config,
+                    now_utc=now_utc,
+                    target_end_time=None if is_special else target_end_time,
+                    live_id=currentLiveId,
+                    session=session,
+                    wake_preloader=preloader_wake_event,
+                    logger=logger,
+                )
+                if not pickup_active:
+                    pickup_coordinator.try_start(
+                        database=database,
+                        config=config,
+                        now_utc=now_utc,
+                        target_end_time=target_end_time,
+                        is_special=is_special,
+                        active_event=active_event,
+                        live_id=currentLiveId,
+                        session=session,
+                        logger=logger,
+                    )
                 # ----------------------------------
 
                 try:
