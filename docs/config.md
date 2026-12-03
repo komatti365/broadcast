@@ -11,20 +11,20 @@ NUCOSen Broadcastが読み取る環境変数の一覧は次の通りです。
 | REQTAGS_EXACT | （省略可）放送対象の動画に少なくとも1つ必要なタグ（完全一致）。リクエスト動画にも適用し、コメントからのリクエストは受付時に確認します。一致しない動画はリクエストDBへ登録しません。半角コンマ（,）区切り |
 | CATEGORY_TAGS | （省略可）カテゴリタグ検索の対象。半角コンマ（,）区切り |
 | GENRE_TAGS | （省略可）ジャンルタグ検索の対象。半角コンマ（,）区切り |
-| NICO_ID | ニコニコアカウントのメールアドレス |
-| NICO_PW | （機密）ニコニコアカウントのパスワード |
-| NICO_TFA | （機密）ニコニコアカウントの2段階認証を突破するための鍵 |
-| NICO_TOKEN | （省略可）ブラウザから抽出した `user_session` 値を直接指定すると、ユーザー名/パスワードを使わずに認証できます |
-| NICO_COOKIE_FILE | （省略可）ログイン時のクッキーを保存/再利用するファイルパス。指定すると初回ログイン後にクッキーが保存され、次回以降はそのファイルからクッキーを読み込んで再利用します |
+| NICO_TOKEN | （推奨）ブラウザから抽出した `user_session` 値。ユーザー名/パスワードを使わずに認証できる主要な認証手段です（`NICO_TOKEN_FILE` も利用可） |
+| NICO_COOKIE_FILE | （推奨）ログイン済みクッキーを保存/再利用する JSON または Netscape 形式のクッキーファイルパス |
+| NICO_ID | （現在無効）旧来のログイン用メールアドレス。Cloudflare Turnstile 対策により自動ログインは無効化されています |
+| NICO_PW | （現在無効）旧来のログイン用パスワード。Cloudflare Turnstile 対策により自動ログインは無効化されています |
+| NICO_TFA | （現在無効）旧来の2段階認証鍵。Cloudflare Turnstile 対策により自動ログインは無効化されています |
 | NICO_REQUEST_DELAY | （省略可）ニコニコAPI呼び出し前の待機秒数。視聴者相当の遅延を入れるための設定。省略時は1.0秒。 |
 | LOGGING_DISCORD_WEBHOOK | （機密）ログの送信先。DiscordのウェブフックURL |
 | DISCORD_VIDEOINFO_WEBHOOK | （機密）動画情報通知に使うDiscordのウェブフックURL。環境変数またはSETTINGS_URLの設定DBで指定できます。未指定時はLOGGING_DISCORD_WEBHOOKを代替利用します |
 | DISCORD_ON_VIDEOINFO | （省略可）1を指定すると引用開始時に動画情報をDiscordに送信します |
-| DISCORD_VIDEOINFO_TEXT | （省略可）動画情報通知メッセージのテンプレート。{title},{id},{length},{view},{comment},{mylist},{description} が使えます |
+| DISCORD_VIDEOINFO_TEXT | （省略可）動画情報通知メッセージのテンプレート。{title},{id},{length},{view},{comment},{mylist},{description},{username},{url} が使えます |
 | BROADCASTER_ON_VIDEOINFO | （省略可）1を指定すると引用開始時に放送者コメントで動画情報を表示します |
-| BROADCASTER_VIDEOINFO_TEXT | （省略可）放送者コメントのテンプレート。{title},{id},{length},{view},{comment},{mylist},{description} が使えます |
+| BROADCASTER_VIDEOINFO_TEXT | （省略可）放送者コメントのテンプレート。{title},{id},{length},{view},{comment},{mylist},{description},{username},{url} が使えます |
 | QUEUE_URL | 放送待ちデータベースのURL |
-| REQUEST_URL | リクエスト受理待ちデータベースのURL。配信中のニコニココメントに `sm123` / `nm123` 形式の動画IDが含まれると、タグ条件を受付時に確認したうえで、対象動画のみここに登録されます。対象外またはタグ確認不能の場合は登録せず、コメント番号宛てに理由を返信します。受付後に引用不可と判定された場合も対象外の返信を送ります。リクエストは受付順に優先キューへ入り、現在の動画が終了した次の切り替わりから通常QUEUEより先に再生します。新規接続前のコメントは対象外です。引用5本ごとに、sm/nmから始まる動画IDでもリクエスト可能なことを運営コメントで案内します。 |
+| REQUEST_URL | リクエスト受理待ちデータベースのURL。配信中のニコニココメントに `sm123` / `nm123` 形式の動画IDが含まれると、タグ条件・NGタグ・クールダウンを受付時に確認したうえで、対象動画のみここに登録されます。対象外または情報確認不能の場合は登録せず、コメント番号宛てに理由を返信します。受付後に引用不可と判定された場合も対象外の返信を送ります。リクエストは受付順に優先キューへ入り、現在の動画が終了した次の切り替わりから通常QUEUEより先に再生します。新規接続前のコメントは対象外です。引用5本ごとに、sm/nmから始まる動画IDでもリクエスト可能なことを運営コメントで案内します。 |
 | SETTINGS_URL | （省略可）データベース上に保存された broadcast 設定を読み書きするための RESTDB.io コレクション URL |
 | QUEUE_PRELOAD_SIZE | （省略可）キューを事前登録する最大件数。省略時は10。 |
 | QUOTED_URL | （省略可）引用済み動画記録先のデータベースURL。指定すると、実施された各引用動画がこのURLに記録されます |
@@ -45,10 +45,19 @@ NUCOSen Broadcastが読み取る環境変数の一覧は次の通りです。
 | NUCOSEN_USER_AD_DISABLED | （省略可）省略しない場合は1を指定すること。指定すると、ニコニ広告を無効にする。 |
 | NUCOSEN_AUTO_RESERVE | （省略可）自動枠取りを有効にするか。省略時またはTrue/1を指定すると自動で次枠を確保する。Falseを指定すると自動枠取りを行わない。 |
 | RESERVE_SLOTS | （省略可）週次の予約開始時刻。`HH:MM` を半角コンマ区切りで複数指定できます（例：`09:00/240,20:00/360`）。`/分` はその枠の放送時間で、省略時は `DURATION_OVERWRITE` を使います。自動予約では、現在時刻以降の次の設定時刻を選びます。 |
+| RESERVE_WEEKDAYS | （省略可）自動予約を許可する曜日。`mon,tue,wed,thu,fri,sat,sun` や `0..6`、`月..日` をコンマ区切りで指定します。省略時は全曜日 |
+| RESERVE_TIMEZONE_OFFSET | （省略可）予約スロット・カレンダー解釈に使うタイムゾーンオフセット（時間、`-12`〜`14`）。省略時は `9` (JST) |
+| RESERVE_MIN_LEAD_MINUTES | （省略可）予約開始時刻までの最小リードタイム（分）。省略時は `5` |
+| RESERVE_MAINTENANCE_STEP_MINUTES | （省略可）メンテナンス回避予約時の短縮・シフト刻み（分）。省略時は `30` |
+| RESERVE_MAINTENANCE_MAX_HOURS | （省略可）メンテナンス回避シフトの最大探索時間（時間）。省略時は `24` |
+| RESERVE_MAX_QUALITY | （省略可）予約枠の最高画質設定。省略時は `6Mbps720p` |
 | NUCOSEN_MAINTENANCE_MESSAGE | （省略可）指定すると、メンテナンス画面の投稿者コメントが置き換えられる |
 | NUCOSEN_CLOSING_MESSAGE | （省略可）指定すると、配信終了の投稿者コメントが置き換えられる |
 | MIN_ALLOWABLE_DURATION | （省略可）省略しない場合は自然数を指定すること。指定すると、ランダム放送で許容する動画の最短長さが変更される（例：100を指定すると1分40秒未満の動画はランダム再生されない）。省略した場合は45秒。リクエストの審査には影響しない。 |
-| MAX_ALLOWABLE_DURATION | （省略可）省略しない場合は自然数を指定すること。指定すると、ランダム放送で許容する動画の最短長さが変更される（例：100を指定すると1分40秒未満の動画はランダム再生されない）。省略した場合は10分。MIN_ALLOWABLE_DURATIONより小さい値となった場合は、最短許容時間の値+10分。リクエストの審査には影響しない。 |
+| MAX_ALLOWABLE_DURATION | （省略可）省略しない場合は自然数を指定すること。指定すると、ランダム放送で許容する動画の最長長さが変更される（例：300を指定すると5分を超える動画はランダム再生されない）。省略した場合は10分。MIN_ALLOWABLE_DURATIONより小さい値となった場合は、最短許容時間の値+10分。リクエストの審査には影響しない。 |
+| MINOR_MIN_VIEW | （省略可）マイナー発掘ソート（`+viewCounter`）時の最低再生数足切り値。省略時は `100` |
+| MINOR_MIN_MYLIST | （省略可）マイナー発掘ソート（`+mylistCounter`）時の最低マイリスト数足切り値。省略時は `10` |
+| MINOR_MIN_LIKE | （省略可）マイナー発掘ソート（`+likeCounter`）時の最低いいね数足切り値。省略時は `10` |
 | NG_VIDEO_IDS | （省略可）省略しない場合はsm123,sm456のようにコンマ区切りで動画IDを列挙すること。指定すると、指定された動画はランダム放送でピックアップしない。 |
 | RESERVE_CALENDAR | （内部利用向け・サポート対象外）nucosen-admin の日付指定予定。JSON配列で、各予定に `date` (`YYYY-MM-DD`)、`time` (`HH:MM`)、`duration_minutes` (30〜1440) を指定します。同じ日に複数の異なる時刻を登録でき、その日の週次設定を置き換えます。時刻は `RESERVE_TIMEZONE_OFFSET` 基準です。 |
 | RESERVE_BLACKOUTS | （内部利用向け・サポート対象外）nucosen-admin の放送休止期間。JSON配列で、各期間に `start_date` と `end_date` (`YYYY-MM-DD`) を指定します。両日を含む期間として扱い、期間中は曜日設定・カレンダー予定にかかわらず新しい予約を作成しません。既に予約済みの枠は自動取消しされないため、配信サイト側で手動取消ししてください。 |

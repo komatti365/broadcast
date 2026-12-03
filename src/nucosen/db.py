@@ -20,7 +20,7 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 import random
 from logging import getLogger
 from os import getcwd
-from re import match
+from re import match, sub
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +33,8 @@ from requests.exceptions import HTTPError
 from requests.exceptions import Timeout as RequestTimeout
 from retry import retry
 
-NetworkErrors = (HTTPError, ConnError)
+NetworkErrors = (HTTPError, ConnError, RequestTimeout)
+DEFAULT_TIMEOUT = 20
 
 
 class RestDbIo(object):
@@ -70,11 +71,11 @@ class RestDbIo(object):
 
         pickupQueueUrl = config("PICKUP_QUEUE_URL", default=None)
         if not pickupQueueUrl:
-            pickupQueueUrl = queueUrl.replace("/queue", "/pickup_queue")
+            pickupQueueUrl = sub(r"/queue/?$", "/pickup_queue", str(queueUrl))
 
         backupQueueUrl = config("BACKUP_QUEUE_URL", default=None)
         if not backupQueueUrl:
-            backupQueueUrl = queueUrl.replace("/queue", "/backup_queue")
+            backupQueueUrl = sub(r"/queue/?$", "/backup_queue", str(queueUrl))
 
         # 防御的バリデーション: 自動生成されたURLが本番キューURLと同一になっていないかチェック
         if str(pickupQueueUrl) == str(queueUrl):
@@ -103,7 +104,7 @@ class RestDbIo(object):
         # キャッシュ競合を防ぐため、常にDBから最優先レコードを1件だけ取得してデキュー
         # priority: -1 (True優先の降順), _id: 1 (古い順の昇順)
         query = '?q={}&h={"$orderby": {"priority": -1, "_id": 1}}&max=1'
-        resp = get(self.__queueUrl + query, headers=self.__header)
+        resp = get(self.__queueUrl + query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         queues: List[Dict[str, str]] = resp.json()
         
@@ -126,7 +127,7 @@ class RestDbIo(object):
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".getQueueVideoIds"))
     def getQueueVideoIds(self) -> set[str]:
         query = '?h={"$fields":{"videoId":1}}'
-        resp = get(self.__queueUrl + query, headers=self.__header)
+        resp = get(self.__queueUrl + query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         queues: List[Dict[str, str]] = resp.json()
         return {item["videoId"] for item in queues if item.get("videoId")}
@@ -136,14 +137,14 @@ class RestDbIo(object):
 
     @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".__deleteQueueItem"))
     def __deleteQueueItem(self, itemId: str):
-        resp = delete(self.__queueUrl+"/"+itemId, headers=self.__header)
+        resp = delete(self.__queueUrl+"/"+itemId, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".clearNonPriorityQueue"))
     def clearNonPriorityQueue(self) -> int:
         """自動補充された通常キュー（priority が True でない要素）のみを削除します。"""
         query = '?h={"$fields":{"_id":1,"priority":1}}'
-        resp = get(self.__queueUrl + query, headers=self.__header)
+        resp = get(self.__queueUrl + query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         items: List[Dict[str, Any]] = resp.json()
         target_ids = [
@@ -155,7 +156,7 @@ class RestDbIo(object):
             return 0
         import json
         delete_query = '?q={"_id":{"$in":' + json.dumps(target_ids) + '}}'
-        delete_resp = delete(self.__queueUrl + "/*" + delete_query, headers=self.__header)
+        delete_resp = delete(self.__queueUrl + "/*" + delete_query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_resp.raise_for_status()
         return len(target_ids)
 
@@ -164,7 +165,7 @@ class RestDbIo(object):
         if self.__settingsUrl is None:
             return {}
 
-        resp = get(self.__settingsUrl + "?q={}", headers=self.__header)
+        resp = get(self.__settingsUrl + "?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         documents: List[Dict[str, Any]] = resp.json()
         
@@ -179,7 +180,7 @@ class RestDbIo(object):
         if self.__settingsUrl is None or len(settings) < 1:
             return
 
-        resp = get(self.__settingsUrl + "?q={}", headers=self.__header)
+        resp = get(self.__settingsUrl + "?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         documents: List[Dict[str, Any]] = resp.json()
         
@@ -193,10 +194,10 @@ class RestDbIo(object):
                 # 値がすでに同一なら余計なPATCHリクエストを送信せずスキップ
                 if str(current_val) == str(v):
                     continue
-                patch_resp = patch(self.__settingsUrl + "/" + str(doc_id), json=payload, headers=self.__header)
+                patch_resp = patch(self.__settingsUrl + "/" + str(doc_id), json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
                 patch_resp.raise_for_status()
             else:
-                post_resp = post(self.__settingsUrl, json=payload, headers=self.__header)
+                post_resp = post(self.__settingsUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
                 post_resp.raise_for_status()
 
     @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".enqueueByList"))
@@ -230,7 +231,7 @@ class RestDbIo(object):
             existingVideoIds.add(item)
         if len(payload) < 1:
             return
-        resp = post(self.__queueUrl, json=payload, headers=self.__header)
+        resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
     @retry(
@@ -266,12 +267,12 @@ class RestDbIo(object):
         if not payload:
             return []
 
-        resp = post(self.__queueUrl, json=payload, headers=self.__header)
+        resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         return enqueued_items
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".priorityEnqueue"))
-    def priorityEnqueue(self, item: str):
+    def priorityEnqueue(self, item: str, *, is_request: bool = False, tags_validated: bool = False):
         if not match("^[a-z][a-z][0-9]+$", item):
             getLogger(__name__).error("E01 優先エンキューのアボート {0}".format(item))
             return
@@ -286,19 +287,23 @@ class RestDbIo(object):
         except Exception as e:
             getLogger(__name__).warning("優先追加用の動画情報取得に失敗しました: {0}".format(e))
             
-        payload = {"videoId": item, "priority": True}
+        payload: Dict[str, Any] = {"videoId": item, "priority": True}
+        if is_request:
+            payload["isRequest"] = True
+        if tags_validated:
+            payload["tagsValidated"] = True
         if title:
             payload["title"] = title
         if thumbnailUrl:
             payload["thumbnailUrl"] = thumbnailUrl
             
-        resp = post(self.__queueUrl, json=payload, headers=self.__header)
+        resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
     @retry(NetworkErrors, tries=10, delay=1, backoff=2, logger=getLogger(__name__ + ".getAndResetRequests"))
     def getAndResetRequests(self) -> Optional[List[str]]:
         query = '?h={"$orderby":{"_id":1}}'
-        resp = get(self.__requestUrl + query, headers=self.__header)
+        resp = get(self.__requestUrl + query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         results: List[Dict[str, Any]] = resp.json()
         if len(results) < 1:
@@ -361,7 +366,7 @@ class RestDbIo(object):
         import json
         query = '?q={"_id":{"$in":' + json.dumps(items) + '}}'
         resp = delete(
-            self.__requestUrl+"/*" + query, headers=self.__header)
+            self.__requestUrl+"/*" + query, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
 
@@ -377,7 +382,7 @@ class RestDbIo(object):
         if thumbnailUrl:
             payload["thumbnailUrl"] = thumbnailUrl
             
-        resp = post(self.__quotedUrl, json=payload, headers=self.__header)
+        resp = post(self.__quotedUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         getLogger(__name__).debug("引用済み動画を記録しました: {0} (Live: {1})".format(videoId, liveId))
         return True
@@ -411,7 +416,7 @@ class RestDbIo(object):
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".updateNowPlaying"))
     def _updateNowPlaying(self, videoId: str, title: str, duration: int) -> Optional[str]:
         # 常に最新の1件にするため、既存の情報を全クリア
-        delete_resp = delete(self.__nowplayingUrl + "/*?q={}", headers=self.__header)
+        delete_resp = delete(self.__nowplayingUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_resp.raise_for_status()
         
         payload = {
@@ -420,7 +425,7 @@ class RestDbIo(object):
             "duration": duration,
             "remainingTime": duration
         }
-        post_resp = post(self.__nowplayingUrl, json=payload, headers=self.__header)
+        post_resp = post(self.__nowplayingUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         post_resp.raise_for_status()
         
         data = post_resp.json()
@@ -442,7 +447,7 @@ class RestDbIo(object):
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".patchNowPlayingTime"))
     def _patchNowPlayingTime(self, doc_id: str, remainingTime: int) -> bool:
-        patch_resp = patch(self.__nowplayingUrl + "/" + str(doc_id), json={"remainingTime": remainingTime}, headers=self.__header)
+        patch_resp = patch(self.__nowplayingUrl + "/" + str(doc_id), json={"remainingTime": remainingTime}, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         patch_resp.raise_for_status()
         return True
 
@@ -458,7 +463,7 @@ class RestDbIo(object):
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".clearNowPlaying"))
     def _clearNowPlaying(self) -> bool:
-        delete_resp = delete(self.__nowplayingUrl + "/*?q={}", headers=self.__header)
+        delete_resp = delete(self.__nowplayingUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_resp.raise_for_status()
         return True
 
@@ -492,21 +497,26 @@ class RestDbIo(object):
         future = self._executor.submit(self.enqueueByList, items)
         future.add_done_callback(self._async_callback)
 
-    def priorityEnqueueAsync(self, item: str):
+    def priorityEnqueueAsync(self, item: str, *, is_request: bool = False, tags_validated: bool = False):
         """非同期で優先エンキュー処理を行います。"""
-        future = self._executor.submit(self.priorityEnqueue, item)
+        future = self._executor.submit(
+            self.priorityEnqueue,
+            item,
+            is_request=is_request,
+            tags_validated=tags_validated,
+        )
         future.add_done_callback(self._async_callback)
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".getPickupQueueCount"))
     def getPickupQueueCount(self) -> int:
-        resp = get(self.__pickupQueueUrl + '?h={"$fields":{"videoId":1}}', headers=self.__header)
+        resp = get(self.__pickupQueueUrl + '?h={"$fields":{"videoId":1}}', headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         items = resp.json()
         return len(items)
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".clearPickupQueue"))
     def clearPickupQueue(self):
-        resp = delete(self.__pickupQueueUrl + "/*?q={}", headers=self.__header)
+        resp = delete(self.__pickupQueueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".addPickupQueueItems"))
@@ -517,6 +527,9 @@ class RestDbIo(object):
         payload = []
         from nucosen.quote import getThumbInfo
         for item in items:
+            if not match("^[a-z][a-z][0-9]+$", item):
+                getLogger(__name__).error("E09 ピックアップエンキューのアボート {0}".format(item))
+                continue
             title = None
             thumbnailUrl = None
             try:
@@ -532,19 +545,21 @@ class RestDbIo(object):
             if thumbnailUrl:
                 data["thumbnailUrl"] = thumbnailUrl
             payload.append(data)
-            
-        resp = post(self.__pickupQueueUrl, json=payload, headers=self.__header)
+
+        if not payload:
+            return
+        resp = post(self.__pickupQueueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".backupCurrentQueue"))
     def backupCurrentQueue(self):
         """現在の queue テーブルを全退避し、queue テーブルを空にします。"""
         # 1. バックアップ先のクリア
-        delete_backup_resp = delete(self.__backupQueueUrl + "/*?q={}", headers=self.__header)
+        delete_backup_resp = delete(self.__backupQueueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_backup_resp.raise_for_status()
 
         # 2. 現在のキューを全取得
-        get_queue_resp = get(self.__queueUrl + '?h={"$orderby": {"priority": -1, "_id": 1}}', headers=self.__header)
+        get_queue_resp = get(self.__queueUrl + '?h={"$orderby": {"priority": -1, "_id": 1}}', headers=self.__header, timeout=DEFAULT_TIMEOUT)
         get_queue_resp.raise_for_status()
         queues = get_queue_resp.json()
 
@@ -557,69 +572,87 @@ class RestDbIo(object):
             video_id = q.get("videoId")
             if not video_id:
                 continue
-            data = {
+            data: Dict[str, Any] = {
                 "videoId": video_id,
-                "priority": q.get("priority", False)
+                "priority": q.get("priority", False),
             }
+            if q.get("isRequest"):
+                data["isRequest"] = True
+            if q.get("tagsValidated"):
+                data["tagsValidated"] = True
             if q.get("title"):
                 data["title"] = q["title"]
             if q.get("thumbnailUrl"):
                 data["thumbnailUrl"] = q["thumbnailUrl"]
             payload.append(data)
 
-        post_backup_resp = post(self.__backupQueueUrl, json=payload, headers=self.__header)
+        if not payload:
+            return
+
+        post_backup_resp = post(self.__backupQueueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
         post_backup_resp.raise_for_status()
 
         # 4. 元のキューを空にする
-        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header)
+        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_queue_resp.raise_for_status()
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".restoreBackupQueue"))
     def restoreBackupQueue(self):
         """backup_queue テーブルの内容を queue テーブルに戻し、backup_queue を空にします。"""
         # 1. バックアップされているキューの取得
-        get_backup_resp = get(self.__backupQueueUrl + '?h={"$orderby": {"_id": 1}}', headers=self.__header)
+        get_backup_resp = get(self.__backupQueueUrl + '?h={"$orderby": {"_id": 1}}', headers=self.__header, timeout=DEFAULT_TIMEOUT)
         get_backup_resp.raise_for_status()
         backups = get_backup_resp.json()
 
-        # 2. queue テーブルをクリア（すでに一部消化されて空になっているはずですが、念のため）
-        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header)
+        if not backups:
+            return
+
+        payload = []
+        for b in backups:
+            video_id = b.get("videoId")
+            if not video_id:
+                continue
+            data: Dict[str, Any] = {
+                "videoId": video_id,
+                "priority": b.get("priority", False),
+            }
+            if b.get("isRequest"):
+                data["isRequest"] = True
+            if b.get("tagsValidated"):
+                data["tagsValidated"] = True
+            if b.get("title"):
+                data["title"] = b["title"]
+            if b.get("thumbnailUrl"):
+                data["thumbnailUrl"] = b["thumbnailUrl"]
+            payload.append(data)
+
+        if not payload:
+            return
+
+        # 2. queue テーブルをクリアしてバックアップを書き戻す
+        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_queue_resp.raise_for_status()
 
-        if backups:
-            # 3. queue テーブルへ書き戻し
-            payload = []
-            for b in backups:
-                video_id = b.get("videoId")
-                if not video_id:
-                    continue
-                data = {
-                    "videoId": video_id,
-                    "priority": b.get("priority", False)
-                }
-                if b.get("title"):
-                    data["title"] = b["title"]
-                if b.get("thumbnailUrl"):
-                    data["thumbnailUrl"] = b["thumbnailUrl"]
-                payload.append(data)
+        post_queue_resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
+        post_queue_resp.raise_for_status()
 
-            post_queue_resp = post(self.__queueUrl, json=payload, headers=self.__header)
-            post_queue_resp.raise_for_status()
-
-        # 4. backup_queue をクリア
-        delete_backup_resp = delete(self.__backupQueueUrl + "/*?q={}", headers=self.__header)
-        delete_backup_resp.raise_for_status()
+        # 3. backup_queue をクリア（失敗しても本番 queue を再削除させない）
+        try:
+            delete_backup_resp = delete(self.__backupQueueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
+            delete_backup_resp.raise_for_status()
+        except Exception as err:
+            getLogger(__name__).warning("backup_queue のクリアに失敗しました: %s", err)
 
     @retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".replaceQueueWithPickup"))
     def replaceQueueWithPickup(self):
         """pickup_queue テーブルの内容を queue テーブルにランダムな順序でコピーします。"""
         # 1. ピックアップキューを取得
-        get_pickup_resp = get(self.__pickupQueueUrl + '?h={"$orderby": {"_id": 1}}', headers=self.__header)
+        get_pickup_resp = get(self.__pickupQueueUrl + '?h={"$orderby": {"_id": 1}}', headers=self.__header, timeout=DEFAULT_TIMEOUT)
         get_pickup_resp.raise_for_status()
         pickups = get_pickup_resp.json()
 
         # 2. queue テーブルをクリア
-        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header)
+        delete_queue_resp = delete(self.__queueUrl + "/*?q={}", headers=self.__header, timeout=DEFAULT_TIMEOUT)
         delete_queue_resp.raise_for_status()
 
         if pickups:
@@ -642,6 +675,6 @@ class RestDbIo(object):
                     data["thumbnailUrl"] = p["thumbnailUrl"]
                 payload.append(data)
 
-            post_queue_resp = post(self.__queueUrl, json=payload, headers=self.__header)
+            post_queue_resp = post(self.__queueUrl, json=payload, headers=self.__header, timeout=DEFAULT_TIMEOUT)
             post_queue_resp.raise_for_status()
 

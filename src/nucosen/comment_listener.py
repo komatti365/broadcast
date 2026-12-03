@@ -19,6 +19,7 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import html
 import json
 import re
@@ -35,6 +36,7 @@ logger = getLogger(__name__)
 
 _VIDEO_ID_PATTERN = re.compile(r"(?<![a-zA-Z0-9])(?:sm|nm)\d+")
 _MAX_FRAME_SIZE = 4 * 1024 * 1024
+_MAX_SEEN_ENTRIES = 5000
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -268,6 +270,16 @@ def _get_live_info(live_id: str, session: Session) -> dict:
     return live_info
 
 
+def _record_bounded_seen(seen: OrderedDict[str, None], key: str, max_size: int = _MAX_SEEN_ENTRIES) -> bool:
+    """Record key if unseen; returns True if newly added, evicting oldest beyond max_size."""
+    if key in seen:
+        return False
+    seen[key] = None
+    while len(seen) > max_size:
+        seen.popitem(last=False)
+    return True
+
+
 def _listen_comment_segments(
     view_uri: str,
     live_id: str,
@@ -276,7 +288,7 @@ def _listen_comment_segments(
     connected_at: float,
     submit_request: Callable[[str, int, str], None],
     reply_to_comment: Callable[[str, int, str], None],
-    seen_comments: set[str],
+    seen_comments: OrderedDict[str, None] | set[str],
     seen_lock: threading.Lock,
     validate_request: Optional[Callable[[str], Optional[str]]] = None,
 ) -> None:
@@ -304,9 +316,14 @@ def _listen_comment_segments(
                         continue
                     comment_key = str(comment_no) if comment_no else f"{timestamp}:{text}"
                     with seen_lock:
-                        if comment_key in seen_comments:
+                        if isinstance(seen_comments, OrderedDict):
+                            added = _record_bounded_seen(seen_comments, comment_key)
+                        else:
+                            added = comment_key not in seen_comments
+                            if added:
+                                seen_comments.add(comment_key)
+                        if not added:
                             continue
-                        seen_comments.add(comment_key)
                     try:
                         _submit_request_and_reply(
                             video_id,
@@ -318,7 +335,10 @@ def _listen_comment_segments(
                         )
                     except Exception:
                         with seen_lock:
-                            seen_comments.discard(comment_key)
+                            if isinstance(seen_comments, OrderedDict):
+                                seen_comments.pop(comment_key, None)
+                            else:
+                                seen_comments.discard(comment_key)
                         raise
                     logger.info(
                         "ニコ生コメントからリクエストを受信しました: %s (コメント番号: %s)",
@@ -333,8 +353,10 @@ def _listen_comment_segments(
                 logger.exception("コメントセグメントの処理に失敗しました")
 
     next_at: Optional[int] = int(time.time()) - 300
-    seen_segments: set[str] = set()
-    while not stop_event.is_set() and next_at is not None:
+    seen_segments: OrderedDict[str, None] = OrderedDict()
+    while not stop_event.is_set():
+        if next_at is None:
+            next_at = int(time.time()) - 30
         parts = urlsplit(view_uri)
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         query["at"] = str(next_at)
@@ -353,8 +375,7 @@ def _listen_comment_segments(
                     if stop_event.is_set():
                         return
                     segment_uri, entry_next_at = _decode_entry(frame)
-                    if segment_uri and segment_uri not in seen_segments:
-                        seen_segments.add(segment_uri)
+                    if segment_uri and _record_bounded_seen(seen_segments, segment_uri):
                         threading.Thread(
                             target=handle_segment,
                             args=(segment_uri,),
@@ -363,7 +384,11 @@ def _listen_comment_segments(
                         ).start()
                     if entry_next_at is not None:
                         following_at = entry_next_at
-                next_at = following_at
+                if following_at is None:
+                    stop_event.wait(5)
+                    next_at = int(time.time()) - 30
+                else:
+                    next_at = following_at
         except requests.RequestException as exc:
             if not stop_event.is_set():
                 logger.warning("コメントサーバーの接続に失敗しました: %s", exc)
@@ -385,13 +410,14 @@ def _run_live_listener(
     import websocket
 
     connected_at = time.time()
-    seen_comments: set[str] = set()
+    seen_comments: OrderedDict[str, None] = OrderedDict()
     seen_lock = threading.Lock()
     websocket_url = None
     reconnect = False
 
     while not stop_event.is_set():
         reconnect_wait = 5
+        received_reconnect = False
         try:
             if websocket_url is None:
                 live_info = _get_live_info(live_id, session)
@@ -470,6 +496,7 @@ def _run_live_listener(
                                 urlencode(query), parts.fragment,
                             ))
                         reconnect_wait = max(0, float(body.get("waitTimeSec") or 0))
+                        received_reconnect = True
                         break
                     elif command_type == "disconnect":
                         reason = body.get("reason", "UNKNOWN")
@@ -485,6 +512,9 @@ def _run_live_listener(
         except Exception as exc:
             if not stop_event.is_set():
                 logger.warning("ニコ生コメント受信の接続に失敗しました (%s): %s", live_id, exc)
+        if not received_reconnect:
+            websocket_url = None
+            reconnect = False
         if not stop_event.is_set():
             stop_event.wait(reconnect_wait)
 

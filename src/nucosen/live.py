@@ -31,6 +31,7 @@ from threading import Lock
 from requests import get, post, put
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
+from requests.exceptions import Timeout as RequestTimeout
 from requests.models import Response
 from retry import retry
 
@@ -67,8 +68,15 @@ def _get_conf_bool(key: str, default: bool = False) -> bool:
 
 config = _config_loader
 
-NetworkErrors = (HTTPError, ConnError, ReLoggedIn)
-UserAgent = _get_conf("NUCOSEN_UA_PREFIX", default="anonymous") + " / NUCOSen Backend"
+NetworkErrors = (HTTPError, ConnError, RequestTimeout, ReLoggedIn)
+DEFAULT_TIMEOUT = 20
+
+
+def get_user_agent() -> str:
+    return _get_conf("NUCOSEN_UA_PREFIX", default="anonymous") + " / NUCOSen Backend"
+
+
+UserAgent = get_user_agent()
 
 _WEEKDAY_MAP = {
     "mon": 0, "0": 0, "月": 0,
@@ -435,12 +443,15 @@ def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bo
 
 
 def shouldReserveNextLive(
-    current_live_end: datetime, now: Optional[datetime] = None
+    current_live_end: datetime,
+    now: Optional[datetime] = None,
+    minutes_before_end: Optional[int] = None,
 ) -> bool:
-    """Return whether the current live is within ten minutes of its scheduled end."""
+    """Return whether the current live is within the reservation trigger window before its scheduled end."""
     now_utc = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
     end_utc = current_live_end.astimezone(timezone.utc)
-    return now_utc >= end_utc - timedelta(minutes=RESERVE_BEFORE_END_MINUTES)
+    lead_minutes = RESERVE_BEFORE_END_MINUTES if minutes_before_end is None else max(0, minutes_before_end)
+    return now_utc >= end_utc - timedelta(minutes=lead_minutes)
 
 
 @retry(
@@ -453,10 +464,10 @@ def getLives(session: Session) -> Tuple[Optional[str], Optional[str]]:
         raise ReLoggedIn("L00 ログインセッション更新")
     url = "https://live2.nicovideo.jp/unama/tool/v2/onairs/user"
     header = {
-        "X-niconico-session": session.cookie.get("user_session"),
-        "User-agent": UserAgent,
+        "X-niconico-session": session.getSessionString(),
+        "User-agent": get_user_agent(),
     }
-    resp = get(url, headers=header)
+    resp = get(url, headers=header, timeout=DEFAULT_TIMEOUT)
     if resp.status_code == 401:
         session.login()
         raise ReLoggedIn("L01 ログインセッション更新")
@@ -495,7 +506,7 @@ def showMessage(liveId: str, msg: str, session: Session, *, permanent: bool = Fa
     global _last_message_time
     url = "https://live2.nicovideo.jp/watch/{0}/operator_comment".format(liveId)
     payload = {"text": msg, "isPermanent": permanent}
-    header = {"User-Agent": UserAgent}
+    header = {"User-Agent": get_user_agent()}
     with _operator_comment_lock:
         now = time.monotonic()
         if _last_message_time > 0:
@@ -530,14 +541,21 @@ def showMessage(liveId: str, msg: str, session: Session, *, permanent: bool = Fa
 
 def generateLiveDict(category: str, communityId: str, tags: List[str]):
     tagDicts = []
+    seen_tags: set[str] = set()
     for tag in tags:
-        tagDicts.append({"label": tag, "isLocked": True})
+        if not isinstance(tag, str):
+            continue
+        cleaned = tag.strip()
+        if not cleaned or cleaned in seen_tags:
+            continue
+        seen_tags.add(cleaned)
+        tagDicts.append({"label": cleaned, "isLocked": True})
     # TODO - Trueではなく"true"とするべき？
     #        quote.py isSoundOnlyは"true"でないと機能しない
 
     # ピックアップ時間の動的パースとフォーマット
-    starts = [s.strip() for s in config("PICKUP_START_TIME", default="19:00").split(",") if s.strip()]
-    ends = [e.strip() for e in config("PICKUP_END_TIME", default="21:00").split(",") if e.strip()]
+    starts = [s.strip() for s in _get_conf("PICKUP_START_TIME", default="19:00").split(",") if s.strip()]
+    ends = [e.strip() for e in _get_conf("PICKUP_END_TIME", default="21:00").split(",") if e.strip()]
     
     if len(starts) != len(ends):
         getLogger(__name__).warning(
@@ -552,11 +570,9 @@ def generateLiveDict(category: str, communityId: str, tags: List[str]):
     pickup_time_str = ", ".join(pickup_ranges) if pickup_ranges else "未設定"
 
     # 番組説明文の取得と置換
-    base_description = str(
-        config(
-            "NUCOSEN_LIVE_DESCRIPTION",
-            default='<font size="+1">NUCOSenへようこそ！</font>',
-        )
+    base_description = _get_conf(
+        "NUCOSEN_LIVE_DESCRIPTION",
+        default='<font size="+1">NUCOSenへようこそ！</font>',
     )
     replaced_description = base_description.replace("{pickup_time}", pickup_time_str)
 
@@ -604,17 +620,25 @@ def takeReservation(
 ) -> Response:
     # TODO - This function SHOULD returns JSON decodable response ONLY.
     url = "https://live2.nicovideo.jp/unama/api/v2/programs"
-    header = {"User-Agent": UserAgent, "X-niconico-session": session.getSessionString()}
+    header = {"User-Agent": get_user_agent(), "X-niconico-session": session.getSessionString()}
     payload = liveDict
     payload["reservationBeginTime"] = startTime.strftime("%Y-%m-%dT%H:%M:%SZ")
     payload["durationMinutes"] = duration
-    response = post(url=url, headers=header, json=payload)
-    responseJson: dict = response.json()
-    responseMeta: dict = responseJson.get("meta", {})
+    response = post(url=url, headers=header, json=payload, timeout=DEFAULT_TIMEOUT)
 
     if response.status_code == 401:
         session.login()
         raise ReLoggedIn("L03 ログインセッション更新")
+
+    try:
+        responseJson: dict = response.json()
+        responseMeta: dict = responseJson.get("meta", {}) if isinstance(responseJson, dict) else {}
+    except ValueError:
+        if response.status_code > 399:
+            getLogger(__name__).info("枠予約失敗 (非JSON応答 HTTP %d): %s", response.status_code, response.text)
+            response.raise_for_status()
+        raise
+
     if (
         response.status_code == 400
         and responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE"
@@ -688,19 +712,79 @@ def _resolve_reserved_live_id(
 
 
 def reserveLiveToGetOverMaintenance(
-    liveDict: Dict[Any, Any], defaultStartTime: datetime, session: Session
+    liveDict: Dict[Any, Any],
+    defaultStartTime: datetime,
+    session: Session,
+    default_duration: Optional[int] = None,
 ) -> List[str]:
     step_minutes = max(5, _get_conf_int("RESERVE_MAINTENANCE_STEP_MINUTES", 30))
     max_hours = max(1, _get_conf_int("RESERVE_MAINTENANCE_MAX_HOURS", 24))
     reserved_live_ids: List[str] = []
     seen_ids: set[str] = set()
 
-    endTime = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
-    currentDuration = int((endTime - defaultStartTime).total_seconds()) // 60
-    if currentDuration <= 0:
+    if default_duration is not None:
+        slot_end_time = defaultStartTime + timedelta(minutes=default_duration)
+        try:
+            next_slot_start = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
+            slot_end_time = min(slot_end_time, next_slot_start)
+        except NoReservationSlotError:
+            pass
+
+        currentDuration = int((slot_end_time - defaultStartTime).total_seconds()) // 60
+        first_reserved = False
+        if currentDuration < 30:
+            getLogger(__name__).warning("W21 枠予約アボート")
+        else:
+            while currentDuration >= 30:
+                resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
+                if resp.status_code == 201:
+                    reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
+                    if reserved_id and reserved_id not in seen_ids:
+                        reserved_live_ids.append(reserved_id)
+                        seen_ids.add(reserved_id)
+                    first_reserved = True
+                    break
+                currentDuration -= step_minutes
+                getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
+            else:
+                getLogger(__name__).error("E20 枠予約失敗")
+
+        shift_start_offset = max(step_minutes, currentDuration) if first_reserved else step_minutes
+        currentStartTime: datetime = defaultStartTime + timedelta(minutes=shift_start_offset)
+        max_attempts = max(1, (max_hours * 60) // step_minutes)
+        blackout_periods = parse_reserve_blackout_periods()
+        for _ in range(max_attempts):
+            if currentStartTime >= slot_end_time:
+                break
+            local_date = currentStartTime.astimezone(_get_reserve_tz()).date()
+            if _is_blackout_date(local_date, blackout_periods):
+                break
+            liveDuration = int((slot_end_time - currentStartTime).total_seconds()) // 60
+            if liveDuration < 30:
+                break
+            resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
+            if resp.status_code == 201:
+                reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
+                if reserved_id and reserved_id not in seen_ids:
+                    reserved_live_ids.append(reserved_id)
+                    seen_ids.add(reserved_id)
+                break
+            currentStartTime += timedelta(minutes=step_minutes)
+            getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
+        else:
+            getLogger(__name__).error("E21 枠予約失敗")
+        return reserved_live_ids
+
+    try:
+        endTime = getStartTimeOfNextLive(defaultStartTime + timedelta(minutes=1))
+        currentDuration = min(1440, int((endTime - defaultStartTime).total_seconds()) // 60)
+    except NoReservationSlotError:
+        currentDuration = 0
+
+    if currentDuration < 30:
         getLogger(__name__).warning("W21 枠予約アボート")
     else:
-        while currentDuration > 0:
+        while currentDuration >= 30:
             resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
             if resp.status_code == 201:
                 reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
@@ -713,17 +797,23 @@ def reserveLiveToGetOverMaintenance(
         else:
             getLogger(__name__).error("E20 枠予約失敗")
 
-    currentStartTime: datetime = defaultStartTime + timedelta(minutes=max(step_minutes, currentDuration))
+    currentStartTime = defaultStartTime + timedelta(minutes=max(step_minutes, currentDuration))
     max_attempts = max(1, (max_hours * 60) // step_minutes)
     blackout_periods = parse_reserve_blackout_periods()
     for _ in range(max_attempts):
         local_date = currentStartTime.astimezone(_get_reserve_tz()).date()
         if _is_blackout_date(local_date, blackout_periods):
-            currentStartTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
+            try:
+                currentStartTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
+            except NoReservationSlotError:
+                break
             continue
-        endTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
-        liveDuration = int((endTime - currentStartTime).total_seconds()) // 60
-        if liveDuration <= 0:
+        try:
+            endTime = getStartTimeOfNextLive(currentStartTime + timedelta(minutes=1))
+        except NoReservationSlotError:
+            break
+        liveDuration = min(1440, int((endTime - currentStartTime).total_seconds()) // 60)
+        if liveDuration < 30:
             currentStartTime += timedelta(minutes=step_minutes)
             continue
         resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
@@ -771,7 +861,9 @@ def reserveLive(
         reserved_id = _resolve_reserved_live_id(response, session)
         return [reserved_id] if reserved_id else []
     elif responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE":
-        return reserveLiveToGetOverMaintenance(liveDict, startTime, session)
+        return reserveLiveToGetOverMaintenance(
+            liveDict, startTime, session, default_duration=duration
+        )
     else:
         response.raise_for_status()
         return []
@@ -786,8 +878,8 @@ def reserveLive(
 )
 def getStartTime(liveId: str, session: Session) -> datetime:
     url = "https://live2.nicovideo.jp/unama/watch/{0}/programinfo".format(liveId)
-    header = {"User-Agent": UserAgent}
-    response = get(url, headers=header, cookies=session.cookie)
+    header = {"User-Agent": get_user_agent()}
+    response = get(url, headers=header, cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if response.status_code == 401:
         session.login()
         raise ReLoggedIn("L04 ログインセッション更新")
@@ -806,8 +898,8 @@ def getStartTime(liveId: str, session: Session) -> datetime:
 )
 def getEndTime(liveId: str, session: Session) -> datetime:
     url = "https://live2.nicovideo.jp/unama/watch/{0}/programinfo".format(liveId)
-    header = {"User-Agent": UserAgent}
-    response = get(url, headers=header, cookies=session.cookie)
+    header = {"User-Agent": get_user_agent()}
+    response = get(url, headers=header, cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if response.status_code == 401:
         session.login()
         raise ReLoggedIn("L05 ログインセッション更新")

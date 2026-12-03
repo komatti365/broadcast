@@ -75,6 +75,7 @@ class CommentRequestDatabaseTests(unittest.TestCase):
         get.assert_called_once_with(
             'https://example.test/requests?h={"$orderby":{"_id":1}}',
             headers={},
+            timeout=20,
         )
         self.assertEqual(
             self.database.popCommentRequestNumbers("sm123"),
@@ -120,6 +121,7 @@ class CommentRequestDatabaseTests(unittest.TestCase):
                 },
             ],
             headers={},
+            timeout=20,
         )
 
 

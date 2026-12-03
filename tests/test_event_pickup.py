@@ -251,6 +251,7 @@ class EventPickupDbTests(unittest.TestCase):
         delete_mock.assert_called_once_with(
             'https://example.test/queue/*?q={"_id":{"$in":["auto-1", "auto-2"]}}',
             headers={"x-apikey": "test"},
+            timeout=20,
         )
 
     def test_clear_non_priority_queue_skips_delete_when_only_priority_items(self):

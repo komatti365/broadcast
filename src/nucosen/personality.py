@@ -25,6 +25,7 @@ from typing import Callable, Iterable, List, Optional, Tuple
 from requests import get
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
+from requests.exceptions import Timeout as RequestTimeout
 from retry import retry
 from decouple import AutoConfig
 from os import getcwd, environ
@@ -43,7 +44,8 @@ def config(key, default=""):
     if key in environ:
         return str(environ[key])
     return str(_configLoader(key, default=default))
-NetworkErrors = (HTTPError, ConnError, RetryRequested)
+NetworkErrors = (HTTPError, ConnError, RequestTimeout, RetryRequested)
+DEFAULT_TIMEOUT = 20
 
 
 def floatConfig(key, default=0.0):
@@ -68,8 +70,11 @@ def nicovideo_delay():
     sleep(delay * uniform(0.9, 1.1))
 
 
-UserAgent = str(config("NUCOSEN_UA_PREFIX", default="anonymous")
-                ) + " / NUCOSen Broadcast Personality System"
+def get_user_agent() -> str:
+    return str(config("NUCOSEN_UA_PREFIX", default="anonymous")) + " / NUCOSen Broadcast Personality System"
+
+
+UserAgent = get_user_agent()
 
 
 def choiceFromRequests(requests: List[str], choicesNum: int) -> Optional[List[str]]:
@@ -137,8 +142,9 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
     if cooldownVideos is None:
         cooldownVideos = set()
     url = "https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search"
+    user_agent = get_user_agent()
     header = {
-        "User-Agent": UserAgent
+        "User-Agent": user_agent
     }
     
     # タグと検索方式（部分一致 vs 完全一致）のペアをマージしてシャッフル
@@ -202,9 +208,9 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
         offset = randint(0, 400)
 
     minimumAllowableDuration = \
-        int(config("MIN_ALLOWABLE_DURATION", default=45))
+        intConfig("MIN_ALLOWABLE_DURATION", default=45)
     maximumAllowableDuration = \
-        int(config("MAX_ALLOWABLE_DURATION", default=10 * 60))
+        intConfig("MAX_ALLOWABLE_DURATION", default=10 * 60)
     if maximumAllowableDuration < minimumAllowableDuration:
         maximumAllowableDuration = minimumAllowableDuration + (10 * 60)
     payload = {
@@ -214,7 +220,7 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
         "filters[lengthSeconds][gte]": minimumAllowableDuration,
         "filters[lengthSeconds][lte]": maximumAllowableDuration,
         "_sort": selected_sort,
-        "_context": UserAgent,
+        "_context": user_agent,
         "_limit": "30",
         "_offset": offset
     }
@@ -231,12 +237,12 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
         for i, genre in enumerate(unique_genres):
             payload[f"filters[genre][{i}]"] = genre
 
-    ngVideos = str(config("NG_VIDEO_IDS",default="")).split(",")
+    ngVideos = {v.strip() for v in str(config("NG_VIDEO_IDS", default="")).split(",") if v.strip()}
 
     nicovideo_delay()
-    response = get(url, headers=header, params=payload)
+    response = get(url, headers=header, params=payload, timeout=DEFAULT_TIMEOUT)
     if response.status_code == 503:
-        return str(config("MAINTENANCE_VIDEO_ID", default="sm17759202")), tag
+        raise RetryRequested("Snapshot API returned 503")
     response.raise_for_status()
     try:
         result = dict(response.json())
@@ -257,7 +263,9 @@ def randomSelection(tags: List[str], session: Session, ngTags: set, cooldownVide
         
         payload["_offset"] = new_offset
         nicovideo_delay()
-        response = get(url, headers=header, params=payload)
+        response = get(url, headers=header, params=payload, timeout=DEFAULT_TIMEOUT)
+        if response.status_code == 503:
+            raise RetryRequested("Snapshot API returned 503")
         response.raise_for_status()
         try:
             result = dict(response.json())
@@ -378,8 +386,9 @@ def selectNewArrivals(tags: List[str], session: Session, limit: int, ngTags: set
     if cooldownVideos is None:
         cooldownVideos = set()
     url = "https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search"
+    user_agent = get_user_agent()
     header = {
-        "User-Agent": UserAgent
+        "User-Agent": user_agent
     }
     
     # 対象のタグ（部分一致、完全一致）をリストアップ
@@ -397,12 +406,12 @@ def selectNewArrivals(tags: List[str], session: Session, limit: int, ngTags: set
         getLogger(__name__).warning("新着動画抽出の検索対象タグが設定されていません")
         return []
         
-    minimumAllowableDuration = int(config("MIN_ALLOWABLE_DURATION", default=45))
-    maximumAllowableDuration = int(config("MAX_ALLOWABLE_DURATION", default=10 * 60))
+    minimumAllowableDuration = intConfig("MIN_ALLOWABLE_DURATION", default=45)
+    maximumAllowableDuration = intConfig("MAX_ALLOWABLE_DURATION", default=10 * 60)
     if maximumAllowableDuration < minimumAllowableDuration:
         maximumAllowableDuration = minimumAllowableDuration + (10 * 60)
 
-    ngVideos = set(str(config("NG_VIDEO_IDS", default="")).split(","))
+    ngVideos = {v.strip() for v in str(config("NG_VIDEO_IDS", default="")).split(",") if v.strip()}
 
     candidates = []
     
@@ -446,7 +455,7 @@ def selectNewArrivals(tags: List[str], session: Session, limit: int, ngTags: set
             "filters[startTime][gte]": gte_str,
             "filters[startTime][lte]": lte_str,
             "_sort": selected_sort,
-            "_context": UserAgent,
+            "_context": user_agent,
             "_limit": "30",
             "_offset": offset
         }
@@ -467,7 +476,7 @@ def selectNewArrivals(tags: List[str], session: Session, limit: int, ngTags: set
 
         try:
             nicovideo_delay()
-            response = get(url, headers=header, params=payload)
+            response = get(url, headers=header, params=payload, timeout=DEFAULT_TIMEOUT)
             if response.status_code == 503:
                 continue
             response.raise_for_status()

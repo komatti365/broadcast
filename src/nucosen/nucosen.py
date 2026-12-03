@@ -17,7 +17,10 @@ You should have received a copy of the GNU Affero General Public License
 along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+from __future__ import annotations
+
 import os
+import re
 import sys
 import collections
 import threading
@@ -55,16 +58,65 @@ _SETTINGS_KEYS = {
     "RESERVE_MIN_LEAD_MINUTES", "RESERVE_MAINTENANCE_STEP_MINUTES",
     "RESERVE_MAINTENANCE_MAX_HOURS", "RESERVE_MAX_QUALITY",
     "COOLDOWN_SIZE", "COOLDOWN_AFFECTS_REQUESTS",
+    "MINOR_MIN_VIEW", "MINOR_MIN_MYLIST", "MINOR_MIN_LIKE",
     "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
     "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE"
 }
+_REQUIRED_SETTINGS = {"LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS"}
 _SENSITIVE_SETTINGS = {"DISCORD_VIDEOINFO_WEBHOOK"}
+
+
+class CooldownStore:
+    """Thread-safe cooldown video history supporting dynamic maxlen updates."""
+
+    def __init__(self, max_size: int = 50) -> None:
+        self._lock = threading.Lock()
+        self._history: collections.deque[str] = collections.deque(maxlen=max(0, max_size))
+
+    def snapshot(self) -> list[str]:
+        with self._lock:
+            return list(self._history)
+
+    def contains(self, video_id: str) -> bool:
+        with self._lock:
+            return video_id in self._history
+
+    def record(self, video_id: str, max_size: int) -> None:
+        normalized_size = max(0, max_size)
+        with self._lock:
+            if normalized_size != self._history.maxlen:
+                self._history = collections.deque(list(self._history), maxlen=normalized_size)
+            if normalized_size > 0:
+                self._history.append(video_id)
 
 
 def _apply_database_settings(settings, settings_keys):
     for key, value in settings.items():
-        if key in settings_keys and value != "":
-            os.environ[key] = value
+        if key not in settings_keys:
+            continue
+        if value == "" and key in _REQUIRED_SETTINGS:
+            continue
+        os.environ[key] = value
+
+
+def _build_video_info_message(template: str, info: dict) -> str:
+    text = template.replace("\\n", "\n")
+    mapping = {
+        "id": info.get("id", ""),
+        "title": info.get("title", ""),
+        "length": info.get("length", ""),
+        "view": info.get("view_counter", 0),
+        "comment": info.get("comment_num", 0),
+        "mylist": info.get("mylist_counter", 0),
+        "description": info.get("description", ""),
+        "username": info.get("user_nickname", ""),
+        "url": f"https://nico.ms/{info.get('id', '')}",
+    }
+    return re.sub(
+        r"\{(id|title|length|view|comment|mylist|description|username|url)\}",
+        lambda m: str(mapping[m.group(1)]),
+        text,
+    )
 
 
 def _get_publishable_settings(settings_keys, config):
@@ -285,8 +337,18 @@ def start_queue_preloader(
     wake_event: threading.Event | None = None,
     current_live_id_getter=None,
     notify_discord=None,
+    pickup_transition_lock: threading.Lock | None = None,
 ):
     """キューの残り登録数をバックグラウンドスレッドで常に監視・補充する preloader を開始します。"""
+    def _get_cooldown_snapshot() -> list[str]:
+        if isinstance(cooldownHistory, CooldownStore):
+            return cooldownHistory.snapshot()
+        with cooldown_lock:
+            return list(cooldownHistory)
+
+    def _is_pickup_active() -> bool:
+        return config("PICKUP_MODE_ACTIVE", default="False").lower() in ("true", "1", "t", "y", "yes")
+
     def preloader_loop():
         logger = getLogger(__name__ + ".preloader")
         logger.info("バックグラウンドのキュー監視スレッドを開始しました")
@@ -313,7 +375,7 @@ def start_queue_preloader(
                     except Exception:
                         active_event = None
 
-                pickup_active = config("PICKUP_MODE_ACTIVE", default="False").lower() in ("true", "1", "t", "y", "yes")
+                pickup_active = _is_pickup_active()
 
                 # QUEUE_PRELOAD_SIZE の動的取得
                 try:
@@ -356,8 +418,7 @@ def start_queue_preloader(
                             
                             # 現在のキューおよびcooldownHistoryとマージして重複を回避
                             existing_video_ids = database.getQueueVideoIds()
-                            with cooldown_lock:
-                                history_copy = list(cooldownHistory)
+                            history_copy = _get_cooldown_snapshot()
                             temp_cooldown = set(history_copy) | existing_video_ids
                             
                             # 新着動画を選出して末尾に追加
@@ -402,8 +463,7 @@ def start_queue_preloader(
                         
                         # 現在キューにあるIDとcooldownHistoryとマージして重複を防止
                         existing_video_ids = database.getQueueVideoIds()
-                        with cooldown_lock:
-                            history_copy = list(cooldownHistory)
+                        history_copy = _get_cooldown_snapshot()
                         temp_cooldown = set(history_copy) | existing_video_ids
                         
                         # NG_TAGS の動的取得
@@ -447,9 +507,16 @@ def start_queue_preloader(
                                 max_attempts -= 1
                     
                     if selections:
-                        logger.info("%d 件の動画をキューに補充します: %s", len(selections), selections)
-                        # preloader 自体がバックグラウンドスレッドで動くため、通常の同期的な enqueueByList を実行
-                        database.enqueueByList(selections)
+                        if pickup_transition_lock is not None:
+                            with pickup_transition_lock:
+                                if _is_pickup_active() != pickup_active:
+                                    logger.info("ピックアップモード切替と競合したため今回の補充をスキップします。")
+                                else:
+                                    logger.info("%d 件の動画をキューに補充します: %s", len(selections), selections)
+                                    database.enqueueByList(selections)
+                        else:
+                            logger.info("%d 件の動画をキューに補充します: %s", len(selections), selections)
+                            database.enqueueByList(selections)
             except Exception as err:
                 logger.error("キュー補充監視スレッドで予期せぬエラーが発生しました: %s", err)
             
@@ -543,11 +610,11 @@ def start_pickup_preparer(database, session, config):
                             database.clearPickupQueue()
                             database.addPickupQueueItems(new_arrivals)
                             logger.info("新着ピックアップキューの登録が完了しました。")
-                            
-                            if not force_prepare:
-                                last_prepared_date = current_date
                         else:
                             logger.warning("新着動画が検出されませんでした。")
+
+                        if not force_prepare:
+                            last_prepared_date = current_date
                             
                     finally:
                         # 強制実行の場合は、終了後に自動的にオフ（False）に戻す
@@ -583,19 +650,22 @@ def start_settings_reloader(database, settings_keys, config, logger, on_settings
                 updated_keys = []
                 calendar_updated = False
                 for key, value in latest_settings.items():
-                    if key in settings_keys and value != "":
-                        old_val = os.environ.get(key, "")
-                        if old_val != value:
-                            os.environ[key] = value
-                            if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", "RESERVE_TIMEZONE_OFFSET"):
-                                calendar_updated = True
-                            if (
-                                key in _SENSITIVE_SETTINGS
-                                or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS")
-                            ):
-                                updated_keys.append(f"{key}: updated")
-                            else:
-                                updated_keys.append(f"{key}: {old_val} -> {value}")
+                    if key not in settings_keys:
+                        continue
+                    if value == "" and key in _REQUIRED_SETTINGS:
+                        continue
+                    old_val = os.environ.get(key, "")
+                    if old_val != value:
+                        os.environ[key] = value
+                        if key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", "RESERVE_TIMEZONE_OFFSET"):
+                            calendar_updated = True
+                        if (
+                            key in _SENSITIVE_SETTINGS
+                            or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS")
+                        ):
+                            updated_keys.append(f"{key}: updated")
+                        else:
+                            updated_keys.append(f"{key}: {old_val} -> {value}")
                 if updated_keys:
                     if calendar_updated and on_settings_updated is not None:
                         try:
@@ -644,8 +714,35 @@ def _get_existing_quote(live_id, session, is_fresh_frame, logger):
     return quote.getCurrent(live_id, session)
 
 
-def start_reservation_monitor(session, config, config_bool, logger):
-    """Reserve the next slot ten minutes before the current live ends."""
+def start_reservation_monitor(
+    session,
+    config,
+    config_bool,
+    logger,
+    auto_reserved_ids: set[str] | None = None,
+    auto_reserved_lock: threading.Lock | None = None,
+):
+    """Reserve the next slot before the current live ends."""
+    def _is_auto_reserved(live_id: str) -> bool:
+        if auto_reserved_ids is None:
+            return False
+        if auto_reserved_lock is not None:
+            with auto_reserved_lock:
+                return live_id in auto_reserved_ids
+        return live_id in auto_reserved_ids
+
+    def _record_auto_reserved(live_ids: list[str]) -> None:
+        if auto_reserved_ids is None:
+            return
+        cleaned = [lid.strip() for lid in live_ids if isinstance(lid, str) and lid.strip()]
+        if not cleaned:
+            return
+        if auto_reserved_lock is not None:
+            with auto_reserved_lock:
+                auto_reserved_ids.update(cleaned)
+        else:
+            auto_reserved_ids.update(cleaned)
+
     def monitor_loop():
         monitor_logger = getLogger(__name__ + ".reservation_monitor")
         monitor_logger.info("次枠予約監視スレッドを開始しました (確認間隔: 15秒)")
@@ -670,19 +767,29 @@ def start_reservation_monitor(session, config, config_bool, logger):
 
                 if next_id is not None:
                     reserved_for_current = None
+                    if _is_auto_reserved(next_id):
+                        last_mismatch = None
+                        time.sleep(15)
+                        continue
                     try:
-                        expected_start, _ = live.getNextReservationSlot(
+                        expected_start_no_lead, _ = live.getNextReservationSlot(
                             now=now, include_lead_time=False
                         )
                     except live.NoReservationSlotError:
-                        expected_start = None
+                        expected_start_no_lead = None
+                    try:
+                        expected_start_with_lead, _ = live.getNextReservationSlot(
+                            now=now, include_lead_time=True
+                        )
+                    except live.NoReservationSlotError:
+                        expected_start_with_lead = None
                     actual_start = live.getStartTime(next_id, session)
-                    if actual_start != expected_start:
-                        mismatch = (current_id, next_id, expected_start, actual_start)
+                    if actual_start not in (expected_start_no_lead, expected_start_with_lead):
+                        mismatch = (current_id, next_id, expected_start_no_lead, actual_start)
                         if mismatch != last_mismatch:
                             expected_text = (
-                                expected_start.strftime("%Y-%m-%d %H:%M UTC")
-                                if expected_start is not None
+                                expected_start_no_lead.strftime("%Y-%m-%d %H:%M UTC")
+                                if expected_start_no_lead is not None
                                 else "予定なし"
                             )
                             actual_text = actual_start.strftime("%Y-%m-%d %H:%M UTC")
@@ -709,7 +816,12 @@ def start_reservation_monitor(session, config, config_bool, logger):
                     continue
 
                 current_end = live.getEndTime(current_id, session)
-                if live.shouldReserveNextLive(current_end, now):
+                try:
+                    lead_minutes = max(0, int(config("RESERVE_MIN_LEAD_MINUTES", default="5")))
+                except (TypeError, ValueError):
+                    lead_minutes = 5
+                trigger_minutes = max(live.RESERVE_BEFORE_END_MINUTES, lead_minutes + 1)
+                if live.shouldReserveNextLive(current_end, now, minutes_before_end=trigger_minutes):
                     reserved_live_ids = live.reserveLive(
                         title=config("LIVE_TITLE"),
                         communityId=config("COMMUNITY"),
@@ -718,6 +830,7 @@ def start_reservation_monitor(session, config, config_bool, logger):
                     )
                     if reserved_live_ids:
                         reserved_for_current = current_id
+                        _record_auto_reserved(reserved_live_ids)
                         _notify_reserved_slots(
                             current_id, reserved_live_ids, session, monitor_logger
                         )
@@ -733,7 +846,6 @@ def start_reservation_monitor(session, config, config_bool, logger):
 
 def run():
     logger = getLogger(__name__)
-    watcher = None
 
     try:
         database = db.RestDbIo()
@@ -769,28 +881,11 @@ def run():
         current_settings = _get_publishable_settings(settings_keys, config)
         database.publish_settings(current_settings)
 
-        cooldownHistory = collections.deque(maxlen=max(0, config_int("COOLDOWN_SIZE", 50)))
-        cooldown_lock = threading.Lock()
+        cooldown_store = CooldownStore(config_int("COOLDOWN_SIZE", 50))
+        cooldown_lock = cooldown_store._lock
 
         # 新着ピックアップの多重開始防止用（日付文字列, スロットインデックス）
         last_started_slot = (None, None)
-
-        def _build_video_info_message(template: str, info: dict) -> str:
-            text = template.replace("\\n", "\n")
-            mapping = {
-                "id": info.get("id", ""),
-                "title": info.get("title", ""),
-                "length": info.get("length", ""),
-                "view": info.get("view_counter", 0),
-                "comment": info.get("comment_num", 0),
-                "mylist": info.get("mylist_counter", 0),
-                "description": info.get("description", ""),
-                "username": info.get("user_nickname", ""),
-                "url": f"https://nico.ms/{info.get('id', '')}"
-            }
-            for key, value in mapping.items():
-                text = text.replace("{" + key + "}", str(value))
-            return text
 
         def _send_discord_notification(url: str, content: str):
             if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
@@ -848,49 +943,23 @@ def run():
                 try:
                     session = sessionCookie.Session.from_cookie_file(cookie_file, *logininfo)
                 except (ValueError, FileNotFoundError) as e:
-                    logger.warning(f"クッキーファイルが無効です: {e}")
-                    logger.info("ユーザー名/パスワードで再度ログインします")
-                    if "" in logininfo[:2]:
-                        getLogger(__name__).info(
-                            "現在のログイン情報: NICO_ID設定済み=%s, NICO_PW設定済み=%s, NICO_TFA設定済み=%s",
-                            bool(logininfo[0]),
-                            bool(logininfo[1]),
-                            bool(logininfo[2]),
-                        )
-                        raise Exception("V00 ログイン情報が不十分です。現在の情報はinfoに出力済み。")
-                    session = sessionCookie.Session(*logininfo)
-                    session.login()
-                    # Save cookies after successful login for future reuse
-                    try:
-                        session.save_cookies(cookie_file)
-                    except Exception:
-                        getLogger(__name__).warning("クッキーの保存に失敗しました")
+                    raise sessionCookie.AuthenticationError(
+                        f"クッキーファイルが無効です ({cookie_file}): {e}"
+                    ) from e
             else:
-                logger.debug(f"クッキーファイルが指定されていますが存在しません: {cookie_file}")
-                if "" in logininfo[:2]:
-                    getLogger(__name__).info(
-                        "現在のログイン情報: NICO_ID設定済み=%s, NICO_PW設定済み=%s, NICO_TFA設定済み=%s",
-                        bool(logininfo[0]),
-                        bool(logininfo[1]),
-                        bool(logininfo[2]),
-                    )
-                    raise Exception("V00 ログイン情報が不十分です。現在の情報はinfoに出力済み。")
-                session = sessionCookie.Session(*logininfo)
-                session.login()
-        else:
-            if "" in logininfo[:2]:
-                getLogger(__name__).info(
-                    "現在のログイン情報: NICO_ID設定済み=%s, NICO_PW設定済み=%s, NICO_TFA設定済み=%s",
-                    bool(logininfo[0]),
-                    bool(logininfo[1]),
-                    bool(logininfo[2]),
+                raise sessionCookie.AuthenticationError(
+                    f"クッキーファイルが見つかりません ({cookie_file})。NICO_TOKEN (または NICO_TOKEN_FILE) を設定するか、有効なクッキーファイルを配置してください。"
                 )
-                raise Exception("V00 ログイン情報が不十分です。現在の情報はinfoに出力済み。")
-            session = sessionCookie.Session(*logininfo)
-            session.login()
+        else:
+            raise sessionCookie.AuthenticationError(
+                "認証情報が設定されていません。NICO_TOKEN (または NICO_TOKEN_FILE) か NICO_COOKIE_FILE を設定してください。"
+            )
         logger.debug("チャンネルループ開始")
 
         preloader_wake_event = threading.Event()
+        pickup_transition_lock = threading.Lock()
+        auto_reserved_ids: set[str] = set()
+        auto_reserved_lock = threading.Lock()
         event_coordinator = EventPickupCoordinator()
         current_live_id_ref: list[str | None] = [None]
 
@@ -903,13 +972,14 @@ def run():
         start_queue_preloader(
             database,
             session,
-            cooldownHistory,
+            cooldown_store,
             cooldown_lock,
             config,
             event_coordinator=event_coordinator,
             wake_event=preloader_wake_event,
             current_live_id_getter=lambda: current_live_id_ref[0],
             notify_discord=_notify_event_discord,
+            pickup_transition_lock=pickup_transition_lock,
         )
 
         # バックグラウンドで新着ピックアップキュー準備スレッドを起動
@@ -924,7 +994,14 @@ def run():
             on_settings_updated=preloader_wake_event.set,
         )
 
-        start_reservation_monitor(session, config, config_bool, logger)
+        start_reservation_monitor(
+            session,
+            config,
+            config_bool,
+            logger,
+            auto_reserved_ids=auto_reserved_ids,
+            auto_reserved_lock=auto_reserved_lock,
+        )
 
         comment_request_stop = None
         pending_reservation_notifications = []
@@ -946,12 +1023,18 @@ def run():
                     logger.warning("W0L 枠未検出")
                     if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
                         logger.info("現枠・次枠がないため、初回枠を確保します。")
-                        pending_reservation_notifications.extend(live.reserveLive(
+                        reserved = live.reserveLive(
                             title=config("LIVE_TITLE"),
                             communityId=config("COMMUNITY"),
                             tags=config("TAGS").split(","),
                             session=session
-                        ))
+                        )
+                        if reserved:
+                            with auto_reserved_lock:
+                                auto_reserved_ids.update(
+                                    lid.strip() for lid in reserved if isinstance(lid, str) and lid.strip()
+                                )
+                        pending_reservation_notifications.extend(reserved)
                         liveIDs = live.getLives(session)
                         if liveIDs[0] is None and liveIDs[1] is None:
                             logger.warning("予約枠を確認できません。60秒後に再確認します。")
@@ -976,14 +1059,16 @@ def run():
                     if i < 5:
                         logger.info("現枠の開始を待機しています。10秒後に再試行します。")
                         clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=10))
+                if liveIDs[0] is None:
+                    logger.warning("現枠の開始を確認できないため、60秒後に再確認します。")
+                    clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                    continue
             elif liveIDs[1] is None:
                 if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
                     logger.info("次枠予約は現在枠終了10分前の監視スレッドが実行します。")
                 else:
                     logger.info("自動枠取りは無効です。次枠の予約はスキップします。")
 
-            if liveIDs[0] is not None and liveIDs[1] is not None:
-                liveIDs = live.sGetLives(session)
             if previous_live_id is not None and liveIDs[0] is not None and liveIDs[0] != previous_live_id:
                 is_fresh_frame = True
             logger.info("現枠: {0}, 次枠: {1}".format(liveIDs[0], liveIDs[1]))
@@ -1002,7 +1087,9 @@ def run():
                             "次枠が未予約のため、自動枠取りは行いません。現在の枠終了まで待機します。"
                         )
                         clock.waitUntil(currentLiveEnd)
-                        is_fresh_frame = True
+                        database.clearNowPlaying()
+                        previous_live_id = liveIDs[0]
+                        continue
                     else:
                         nextLiveBegin = live.getStartTime(liveIDs[1], session)
                         clock.waitUntil(currentLiveEnd)
@@ -1012,8 +1099,8 @@ def run():
                             )
                         database.clearNowPlaying()
                         clock.waitUntil(nextLiveBegin)
-                        is_fresh_frame = True
-                        liveIDs = live.getLives(session)
+                        previous_live_id = liveIDs[0]
+                        continue
                 else:
                     logger.info("一般動画の引用を検知しました: {0}".format(currentQuote))
                     quote.stop(liveIDs[0], session)
@@ -1027,8 +1114,13 @@ def run():
                         or "システムが異常停止したため、自動回復機能により復旧しました。\n" +\
                         "ご迷惑をおかけし大変申し訳ございません。まもなく再開いたします。"
                     database.clearNowPlaying()
-                    live.showMessage(
-                        liveIDs[0], emergencyStopMessage, session)
+                    try:
+                        live.showMessage(
+                            liveIDs[0], emergencyStopMessage, session)
+                    except sessionCookie.AuthenticationError:
+                        raise
+                    except Exception as err:
+                        logger.warning("緊急復旧メッセージの送信に失敗しました: %s", err)
                     clock.waitUntil(maintenanceEnd)
 
             currentLiveId = liveIDs[0]
@@ -1055,6 +1147,16 @@ def run():
                 live.showMessage(live_id, f">>{comment_no} {message}", session)
 
             def validate_comment_request(video_id: str) -> str | None:
+                if (
+                    config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False)
+                    and cooldown_store.contains(video_id)
+                ):
+                    logger.info(
+                        "コメントリクエストをクールダウン履歴により受付時に拒否しました: %s",
+                        video_id,
+                    )
+                    return "最近再生されたばかりのため、リクエストを受け付けられません"
+
                 request_tags = [
                     tag.strip()
                     for tag in config("REQTAGS", "").split(",")
@@ -1070,7 +1172,22 @@ def run():
                     request_tags_exact,
                     _get_active_event_for_request(),
                 )
-                if not request_tags and not request_tags_exact:
+                ng_tags_list = [
+                    tag.strip()
+                    for tag in config("NG_TAGS", "").split(",")
+                    if tag.strip()
+                ]
+                ng_tags_exact_set = {
+                    tag.strip()
+                    for tag in config("NG_TAGS_EXACT", "").split(",")
+                    if tag.strip()
+                }
+                if (
+                    not request_tags
+                    and not request_tags_exact
+                    and not ng_tags_list
+                    and not ng_tags_exact_set
+                ):
                     return None
 
                 try:
@@ -1087,7 +1204,16 @@ def run():
                     )
                     return "必須タグを確認できなかったため、リクエストを受け付けられません"
 
-                if not personality.matchesRequestTags(
+                if (ng_tags_list or ng_tags_exact_set) and quote.hasNgTag(
+                    video_tags, set(ng_tags_list), ng_tags_exact_set
+                ):
+                    logger.info(
+                        "コメントリクエストをNGタグ条件により受付時に拒否しました: %s",
+                        video_id,
+                    )
+                    return "NGタグが含まれているため、リクエストを受け付けられません"
+
+                if (request_tags or request_tags_exact) and not personality.matchesRequestTags(
                     video_tags, request_tags, request_tags_exact
                 ):
                     logger.info(
@@ -1096,6 +1222,27 @@ def run():
                     )
                     return "リクエスト対象のタグが含まれていません"
                 return None
+
+            def _filter_cooldown_requests(request_ids: list[str] | None) -> list[str] | None:
+                if not request_ids or not config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
+                    return request_ids
+                cooldown_set = set(cooldown_store.snapshot())
+                filtered: list[str] = []
+                for req in request_ids:
+                    if req in cooldown_set:
+                        logger.info(
+                            "リクエストをクールダウン履歴によりキュー登録前に除外しました: %s",
+                            req,
+                        )
+                        comment_requests = database.popCommentRequestNumbers(req)
+                        comment_listener.reply_to_requests(
+                            comment_requests,
+                            send_request_reply,
+                            "最近再生されたばかりのため、今回は再生できませんでした",
+                        )
+                    else:
+                        filtered.append(req)
+                return filtered or None
 
             def enqueue_tag_matched_requests(request_ids: list[str]) -> None:
                 request_tags = [
@@ -1172,6 +1319,8 @@ def run():
 
             is_first_video = (currentQuote is None) and is_fresh_frame
             is_fresh_frame = False
+            active_auto_pickup_end: datetime | None = None
+            opening_fallback_unquotable = False
             while True:
                 active_event = event_coordinator.sync(
                     live_id=currentLiveId,
@@ -1186,6 +1335,7 @@ def run():
                 nextVideoId = None
                 is_requested = False
                 is_opening = is_first_video
+                is_opening_fallback = False
 
                 # 動画が決定するまで繰り返すセーフティループ
                 last_wait_comment_time = datetime.min
@@ -1194,14 +1344,7 @@ def run():
                         if is_first_video and config("OPENING_VIDEO_ID"):
                             nextVideoId = config("OPENING_VIDEO_ID")
                         else:
-                            db_requests = database.getAndResetRequests()
-                            if db_requests is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
-                                with cooldown_lock:
-                                    history_copy = list(cooldownHistory)
-                                cooldown_set = set(history_copy)
-                                db_requests = [req for req in db_requests if req not in cooldown_set]
-                                if not db_requests:
-                                    db_requests = None
+                            db_requests = _filter_cooldown_requests(database.getAndResetRequests())
                             if db_requests is not None:
                                 enqueue_tag_matched_requests(db_requests)
 
@@ -1209,14 +1352,7 @@ def run():
                             is_requested = database.wasLastDequeuedRequest()
                             if nextVideoId is None:
                                 logger.debug("キューが空なので補充を行います")
-                                request_ids = database.getAndResetRequests()
-                                if request_ids is not None and config_bool("COOLDOWN_AFFECTS_REQUESTS", default=False):
-                                    with cooldown_lock:
-                                        history_copy = list(cooldownHistory)
-                                    cooldown_set = set(history_copy)
-                                    request_ids = [req for req in request_ids if req not in cooldown_set]
-                                    if not request_ids:
-                                        request_ids = None
+                                request_ids = _filter_cooldown_requests(database.getAndResetRequests())
                                 if request_ids is not None:
                                     enqueue_tag_matched_requests(request_ids)
                                     nextVideoId = database.dequeue()
@@ -1227,26 +1363,49 @@ def run():
                                 genre_tags_list = [c.strip() for c in config("GENRE_TAGS", "").split(",") if c.strip()]
                                 req_tags_exact = [t.strip() for t in config("REQTAGS_EXACT", "").split(",") if t.strip()]
                                 ng_tags_exact_set = set(t.strip() for t in config("NG_TAGS_EXACT", "").split(",") if t.strip())
-                                with cooldown_lock:
-                                    history_copy = list(cooldownHistory)
-                                if active_event is not None:
-                                    selection, _, _ = personality.randomSelectionWithEventPickup(
-                                        config("REQTAGS").split(","),
-                                        session,
-                                        set(config("NG_TAGS").split(",")),
-                                        set(history_copy),
-                                        categoryTags=category_tags_list,
-                                        genreTags=genre_tags_list,
-                                        exactTags=req_tags_exact,
-                                        ngTagsExact=ng_tags_exact_set,
-                                        eventTags=list(active_event.tags),
-                                        eventExactTags=list(active_event.exact_tags),
-                                        eventProbability=active_event.probability,
-                                    )
-                                else:
-                                    selection, _ = personality.randomSelection(
-                                        config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
+                                history_copy = cooldown_store.snapshot()
+                                pickup_now = config_bool("PICKUP_MODE_ACTIVE", default=False)
+                                selection = None
+                                if pickup_now:
+                                    try:
+                                        max_age_hours = max(1, config_int("PICKUP_MAX_AGE_HOURS", 24))
+                                        arrivals = personality.selectNewArrivals(
+                                            tags=config("REQTAGS").split(","),
+                                            session=session,
+                                            limit=1,
+                                            ngTags=set(config("NG_TAGS").split(",")),
+                                            cooldownVideos=set(history_copy),
+                                            categoryTags=category_tags_list,
+                                            genreTags=genre_tags_list,
+                                            exactTags=req_tags_exact,
+                                            ngTagsExact=ng_tags_exact_set,
+                                            maxAgeHours=max_age_hours,
+                                        )
+                                        if arrivals:
+                                            selection = arrivals[0]
+                                    except Exception as pickup_err:
+                                        logger.warning("緊急新着選出に失敗しました。通常ランダム選出にフォールバックします: %s", pickup_err)
+                                if selection is None:
+                                    if active_event is not None:
+                                        selection, _, _ = personality.randomSelectionWithEventPickup(
+                                            config("REQTAGS").split(","),
+                                            session,
+                                            set(config("NG_TAGS").split(",")),
+                                            set(history_copy),
+                                            categoryTags=category_tags_list,
+                                            genreTags=genre_tags_list,
+                                            exactTags=req_tags_exact,
+                                            ngTagsExact=ng_tags_exact_set,
+                                            eventTags=list(active_event.tags),
+                                            eventExactTags=list(active_event.exact_tags),
+                                            eventProbability=active_event.probability,
+                                        )
+                                    else:
+                                        selection, _ = personality.randomSelection(
+                                            config("REQTAGS").split(","), session, set(config("NG_TAGS").split(",")), set(history_copy), categoryTags=category_tags_list, genreTags=genre_tags_list, exactTags=req_tags_exact, ngTagsExact=ng_tags_exact_set)
                                 nextVideoId = selection
+                    except sessionCookie.AuthenticationError:
+                        raise
                     except Exception as err:
                         logger.warning("動画の取得または緊急補充に失敗しました: %s", err)
                         nextVideoId = None
@@ -1255,9 +1414,10 @@ def run():
                     if nextVideoId is None:
                         # 1. オープニング動画が設定されていれば、時間稼ぎとして引用
                         opening_video = config("OPENING_VIDEO_ID")
-                        if opening_video:
+                        if opening_video and not opening_fallback_unquotable:
                             logger.info("キューが空のため、時間稼ぎとしてオープニング動画 (%s) を再生します", opening_video)
                             nextVideoId = opening_video
+                            is_opening_fallback = True
                             break
 
                         # 2. オープニング動画もない場合は、キュー補充を待機
@@ -1266,6 +1426,8 @@ def run():
                             wait_msg = "【お知らせ】現在リクエスト動画の補充を待機しています... (リクエスト歓迎！)"
                             try:
                                 live.showMessage(currentLiveId, wait_msg, session)
+                            except sessionCookie.AuthenticationError:
+                                raise
                             except Exception as e:
                                 logger.warning("待機メッセージのコメント送信に失敗しました: %s", e)
                             last_wait_comment_time = now
@@ -1341,6 +1503,10 @@ def run():
                 videoInfo = quote.getVideoInfo(nextVideoId, session, set(config("NG_TAGS").split(",")), ngTagsExact=ng_tags_exact_set)
                 if videoInfo[0] is False:
                     logger.warning("V20 引用不能エラーのためスキップします: {0} {1}".format(nextVideoId, currentLiveId))
+                    if is_opening:
+                        is_first_video = False
+                    if is_opening_fallback:
+                        opening_fallback_unquotable = True
 
                     comment_requests = database.popCommentRequestNumbers(nextVideoId)
                     comment_listener.reply_to_unquotable_requests(
@@ -1354,6 +1520,8 @@ def run():
                         if not comment_requests:
                             try:
                                 live.showMessage(currentLiveId, reject_msg_nico, session)
+                            except sessionCookie.AuthenticationError:
+                                raise
                             except Exception as err:
                                 logger.warning("スキップ通知のニコ生コメント送信に失敗しました: %s", err)
 
@@ -1365,23 +1533,44 @@ def run():
                                 logger.warning("スキップ通知のDiscord送信に失敗しました: %s", err)
 
                     continue
+                opening_fallback_unquotable = False
                 database.popCommentRequestNumbers(nextVideoId)
                 if datetime.now(timezone.utc) + videoInfo[1] > currentLiveEnd - timedelta(minutes=1):
                     logger.info("引用アボート: 時間内に引用が終了しない見込みです")
-                    database.priorityEnqueueAsync(nextVideoId)
-                    quote.loop(
-                        currentLiveId, get_specific_video_ids()[CLOSING], session)
+                    if (
+                        nextVideoId not in get_specific_video_ids()
+                        and nextVideoId != config("OPENING_VIDEO_ID")
+                    ):
+                        database.priorityEnqueueAsync(
+                            nextVideoId,
+                            is_request=is_requested,
+                            tags_validated=database.wasLastDequeuedRequestTagsValidated(),
+                        )
+                    try:
+                        quote.loop(
+                            currentLiveId, get_specific_video_ids()[CLOSING], session)
+                    except sessionCookie.AuthenticationError:
+                        raise
+                    except Exception as err:
+                        logger.warning("エンディング動画の引用開始に失敗しました: %s", err)
                     database.clearNowPlaying()
-                    live.showMessage(
-                        currentLiveId,
-                        config("NUCOSEN_CLOSING_MESSAGE") or
-                        "この枠の放送は終了しました。\nご視聴ありがとうございました。",
-                        session, permanent=True)
+                    try:
+                        live.showMessage(
+                            currentLiveId,
+                            config("NUCOSEN_CLOSING_MESSAGE") or
+                            "この枠の放送は終了しました。\nご視聴ありがとうございました。",
+                            session, permanent=True)
+                    except sessionCookie.AuthenticationError:
+                        raise
+                    except Exception as err:
+                        logger.warning("エンディングメッセージの送信に失敗しました: %s", err)
                     clock.waitUntil(currentLiveEnd)
                     break
                 # --- 新着ピックアップモード制御 ---
                 is_special = nextVideoId in get_specific_video_ids() or nextVideoId == config("OPENING_VIDEO_ID")
                 pickup_active = config("PICKUP_MODE_ACTIVE", "False").lower() in ("true", "1", "t", "y", "yes")
+                if not pickup_active:
+                    active_auto_pickup_end = None
 
                 def get_pickup_slots() -> list[tuple[datetime, datetime, int]]:
                     """PICKUP_START_TIME と PICKUP_END_TIME から本日（または跨ぎ）の複数の時間枠（UTC）のリストを生成します。"""
@@ -1445,26 +1634,36 @@ def run():
                         logger.info("新着ピックアップモードの開始条件を検知しました。スロット [%d]: %s 〜 %s", active_slot_idx, active_slot[0], active_slot[1])
                         backup_done = False
                         try:
-                            # 先に開始済みスロットを記録して、多重開始を防ぐ
-                            last_started_slot = (active_slot_key, active_slot_idx)
+                            with pickup_transition_lock:
+                                # 先に開始済みスロットを記録して、多重開始を防ぐ
+                                last_started_slot = (active_slot_key, active_slot_idx)
 
-                            # 先にフラグをアクティブにし、Preloaderによる自動補充を一時停止する（レースコンディション回避）
-                            database.publish_settings({"PICKUP_MODE_ACTIVE": "True"})
-                            os.environ["PICKUP_MODE_ACTIVE"] = "True"
-                            pickup_active = True
+                                # 先にフラグをアクティブにし、Preloaderによる通常補充との競合を回避
+                                database.publish_settings({"PICKUP_MODE_ACTIVE": "True"})
+                                os.environ["PICKUP_MODE_ACTIVE"] = "True"
+                                pickup_active = True
+
+                                # 現在のキューを退避し、新着ピックアップと入れ替え
+                                database.backupCurrentQueue()
+                                backup_done = True
+                                database.replaceQueueWithPickup()
+                                active_auto_pickup_end = active_slot[1]
 
                             # 運営コメントで通知
                             start_msg = "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
-                            live.showMessage(currentLiveId, start_msg, session)
-
-                            # 現在のキューを退避し、新着ピックアップと入れ替え
-                            database.backupCurrentQueue()
-                            backup_done = True
-                            database.replaceQueueWithPickup()
+                            try:
+                                live.showMessage(currentLiveId, start_msg, session)
+                            except sessionCookie.AuthenticationError:
+                                raise
+                            except Exception as notify_err:
+                                logger.warning("新着ピックアップ開始通知の送信に失敗しました: %s", notify_err)
+                        except sessionCookie.AuthenticationError:
+                            raise
                         except Exception as e:
                             logger.error("新着ピックアップモードの開始処理中に例外が発生しました。ロールバックを実行します: %s", e)
                             # 例外時は記録をリセット
                             last_started_slot = (None, None)
+                            active_auto_pickup_end = None
                             if backup_done:
                                 try:
                                     # バックアップから通常キューを復元（ロールバック）
@@ -1482,38 +1681,31 @@ def run():
                             os.environ["PICKUP_MODE_ACTIVE"] = "False"
                             pickup_active = False
 
-                # 2. 終了判定：「ピックアップキューが終わる直前の動画が再生されるか、次の引用で指定時刻を過ぎそうになるところ」
-                elif pickup_active and not is_special:
-                    # 現在アクティブな、または直近にアクティブだったスロットを特定する
-                    # (開始時刻が現在時刻以前であるスロットの中で、最も開始時刻が新しいものを探す)
-                    past_or_active_slots = [
-                        (start, end, idx) for start, end, idx in pickup_slots if now_utc >= start
-                    ]
-                    
-                    if past_or_active_slots:
-                        # 最も新しい開始時刻を持つスロットを特定
-                        _, current_slot_end, _ = max(past_or_active_slots, key=lambda x: x[0])
-                        
-                        # 終了判定:
-                        # 1. すでに現在時刻がスロット終了時刻を過ぎている、または
-                        # 2. 次の動画の終了見込み時刻がスロット終了時刻を過ぎる
-                        is_end_time_over = (now_utc >= current_slot_end) or (target_end_time >= current_slot_end)
-                    else:
-                        # 過去に開始されたスロットが見つからない場合のセーフティ
-                        is_end_time_over = True
+                # 2. 終了判定：自動開始した新着ピックアップのみ、終了時刻で通常運用へ戻す
+                elif pickup_active and not is_special and active_auto_pickup_end is not None:
+                    is_end_time_over = (now_utc >= active_auto_pickup_end) or (target_end_time >= active_auto_pickup_end)
 
                     if is_end_time_over:
                         logger.info("新着ピックアップモードの終了条件を検知しました。キューの復元を行います。")
                         try:
                             # 運営コメントで通知
                             end_msg = "【運営からのお知らせ】この動画をもちまして「新着ピックアップモード」を終了し、通常運用（通常リクエストおよびランダム再生）に戻ります。ご視聴ありがとうございました！"
-                            live.showMessage(currentLiveId, end_msg, session)
+                            try:
+                                live.showMessage(currentLiveId, end_msg, session)
+                            except sessionCookie.AuthenticationError:
+                                raise
+                            except Exception as notify_err:
+                                logger.warning("新着ピックアップ終了通知の送信に失敗しました: %s", notify_err)
 
-                            # バックアップした通常キューを復元
-                            database.restoreBackupQueue()
+                            with pickup_transition_lock:
+                                # バックアップした通常キューを復元
+                                database.restoreBackupQueue()
+                        except sessionCookie.AuthenticationError:
+                            raise
                         except Exception as e:
                             logger.error("新着ピックアップモードの終了・キュー復元処理中に例外が発生しました: %s", e)
                         finally:
+                            active_auto_pickup_end = None
                             # 例外が発生した場合でも、放送継続を優先するため確実にフラグを False に戻して自動補充を再開する
                             try:
                                 database.publish_settings({"PICKUP_MODE_ACTIVE": "False"})
@@ -1523,7 +1715,23 @@ def run():
                             pickup_active = False
                 # ----------------------------------
 
-                quote.once(currentLiveId, nextVideoId, session, skip_stop=is_opening)
+                try:
+                    quote.once(
+                        currentLiveId,
+                        nextVideoId,
+                        session,
+                        skip_stop=is_opening,
+                        known_length=videoInfo[1],
+                    )
+                except sessionCookie.AuthenticationError:
+                    raise
+                except Exception as err:
+                    logger.error("動画の引用開始に失敗しました (%s): %s", nextVideoId, err)
+                    is_first_video = False
+                    continue
+
+                # 引用開始直後に再生終了見込み時刻を確定させる
+                target_end_time = datetime.now(timezone.utc) + videoInfo[1]
                 quoted_video_count += 1
                 if quoted_video_count % 5 == 0:
                     try:
@@ -1532,20 +1740,28 @@ def run():
                             "リクエストは、sm/nmから始まる動画ID（例: sm123）をコメントに投稿しても可能です。",
                             session,
                         )
+                    except sessionCookie.AuthenticationError:
+                        raise
                     except Exception as err:
                         logger.warning(
                             "リクエスト方法の運営コメント送信に失敗しました: %s",
                             err,
                         )
 
+                def _ensure_video_detail() -> dict | None:
+                    nonlocal videoDetail
+                    if videoDetail is None or videoDetail.get("id") != nextVideoId:
+                        videoDetail = quote.getThumbInfo(nextVideoId)
+                    return videoDetail
+
                 if config_bool("DISCORD_ON_VIDEOINFO", default=False):
                     webhook = config("DISCORD_VIDEOINFO_WEBHOOK", default="") or config("LOGGING_DISCORD_WEBHOOK", default="")
                     if webhook:
                         try:
-                            videoDetail = quote.getThumbInfo(nextVideoId)
+                            detail = _ensure_video_detail()
                             discordMessage = _build_video_info_message(
                                 config("DISCORD_VIDEOINFO_TEXT", default="再生中:{title}\nhttps://nico.ms/{id} #{id}\n再生時間:{length} 再生数:{view} コメント:{comment} マイリスト:{mylist}"),
-                                videoDetail
+                                detail
                             )
                             _send_discord_notification(webhook, discordMessage)
                         except Exception as err:
@@ -1555,21 +1771,22 @@ def run():
 
                 if config_bool("BROADCASTER_ON_VIDEOINFO", default=False):
                     try:
-                        videoDetail = quote.getThumbInfo(nextVideoId)
+                        detail = _ensure_video_detail()
                         broadcasterMessage = _build_video_info_message(
                             config("BROADCASTER_VIDEOINFO_TEXT", default="放送者コメント:{title}\n再生時間:{length} 再生数:{view} コメント:{comment} マイリスト:{mylist}"),
-                            videoDetail
+                            detail
                         )
                         live.showMessage(currentLiveId, broadcasterMessage, session)
+                    except sessionCookie.AuthenticationError:
+                        raise
                     except Exception as err:
                         logger.warning("放送者コメント動画情報送信に失敗しました: %s", err)
                 title = None
                 thumbnail_url = None
                 try:
-                    if videoDetail is None or videoDetail.get("id") != nextVideoId:
-                        videoDetail = quote.getThumbInfo(nextVideoId)
-                    title = videoDetail.get("title")
-                    thumbnail_url = videoDetail.get("thumbnail_url")
+                    detail = _ensure_video_detail()
+                    title = detail.get("title")
+                    thumbnail_url = detail.get("thumbnail_url")
                 except Exception as err:
                     logger.warning("引用履歴用の動画情報取得に失敗しました: %s", err)
                     if videoInfo and len(videoInfo) > 2 and videoInfo[2]:
@@ -1578,20 +1795,26 @@ def run():
                             title = parts[0]
                 
                 database.recordQuotedVideo(nextVideoId, currentLiveId, title=title, thumbnailUrl=thumbnail_url)
-                with cooldown_lock:
-                    current_cooldown_size = max(0, config_int("COOLDOWN_SIZE", 50))
-                    if current_cooldown_size != cooldownHistory.maxlen:
-                        cooldownHistory = collections.deque(list(cooldownHistory), maxlen=current_cooldown_size)
-                        
-                    if current_cooldown_size > 0 and nextVideoId not in get_specific_video_ids():
-                        cooldownHistory.append(nextVideoId)
+                current_cooldown_size = max(0, config_int("COOLDOWN_SIZE", 50))
+                if nextVideoId not in get_specific_video_ids():
+                    cooldown_store.record(nextVideoId, current_cooldown_size)
                 duration_seconds = int(videoInfo[1].total_seconds())
                 nowplaying_doc_id = database.updateNowPlaying(nextVideoId, videoInfo[2], duration_seconds)
-                live.showMessage(currentLiveId, videoInfo[2], session)
+                try:
+                    live.showMessage(currentLiveId, videoInfo[2], session)
+                except sessionCookie.AuthenticationError:
+                    raise
+                except Exception as err:
+                    logger.warning("再生中タイトルの運営コメント送信に失敗しました: %s", err)
 
                 if is_opening:
                     if config("NUCOSEN_OPENING_MESSAGE"):
-                        live.showMessage(currentLiveId, config("NUCOSEN_OPENING_MESSAGE"), session)
+                        try:
+                            live.showMessage(currentLiveId, config("NUCOSEN_OPENING_MESSAGE"), session)
+                        except sessionCookie.AuthenticationError:
+                            raise
+                        except Exception as err:
+                            logger.warning("オープニングメッセージの運営コメント送信に失敗しました: %s", err)
                     
                     # 初回動画の再生時に、設定されているタグのリスト全体を運営コメントに流す
                     try:
@@ -1608,6 +1831,8 @@ def run():
                                 f" (出現率 {active_event.probability}%, {_format_event_pickup_tags_summary(active_event)})"
                             )
                         live.showMessage(currentLiveId, tags_message, session)
+                    except sessionCookie.AuthenticationError:
+                        raise
                     except Exception as err:
                         logger.warning("タグ一覧の運営コメント送信に失敗しました: %s", err)
                 
@@ -1615,7 +1840,6 @@ def run():
 
 
                 # 引用終了まで一気に待機せず、最大10秒刻みで残り時間をDBに更新し続ける
-                target_end_time = datetime.now(timezone.utc) + videoInfo[1]
                 while True:
                     now = datetime.now(timezone.utc)
                     if now >= target_end_time:
@@ -1635,16 +1859,11 @@ def run():
                 comment_request_stop.set()
                 comment_request_stop = None
             current_live_id_ref[0] = None
-            if watcher is not None:
-                watcher.stop()
-                watcher = None
             logger.info("放送が終了しました: {0}".format(currentLiveId))
             previous_live_id = currentLiveId
     except Exception:
         if "comment_request_stop" in locals() and comment_request_stop is not None:
             comment_request_stop.set()
-        if watcher is not None:
-            watcher.stop()
         t = format_exc()
         logger.critical("例外がキャッチされませんでした\n```\n{0}\n```".format(t))
-        sys.exit(0)
+        sys.exit(1)

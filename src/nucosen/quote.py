@@ -21,13 +21,14 @@ from decouple import AutoConfig
 from os import getcwd
 from datetime import timedelta
 from logging import getLogger
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, Iterable
 from time import sleep
 from random import uniform
 
 from requests import delete, get, post, patch
 from requests.exceptions import ConnectionError as ConnError
 from requests.exceptions import HTTPError
+from requests.exceptions import Timeout as RequestTimeout
 from retry import retry
 
 from nucosen.sessionCookie import Session
@@ -47,13 +48,14 @@ class RetryRequired(Exception):
 
 
 config = AutoConfig(getcwd())
-NetworkErrors = (HTTPError, ConnError, ReLoggedIn, RetryRequired)
+NetworkErrors = (HTTPError, ConnError, RequestTimeout, ReLoggedIn, RetryRequired)
+DEFAULT_TIMEOUT = 20
 
 def boolConfig(key, default=False):
     value = config(key, default=default)
     if isinstance(value, bool):
         return value
-    return str(value).lower() in ("1", "true", "yes", "on")
+    return str(value).strip().lower() in ("1", "true", "t", "y", "yes", "on")
 
 
 def floatConfig(key, default=0.0):
@@ -65,9 +67,10 @@ def floatConfig(key, default=0.0):
 NICO_REQUEST_DELAY = max(0.0, floatConfig("NICO_REQUEST_DELAY", 1.0))
 
 def nicovideo_delay():
-    if NICO_REQUEST_DELAY <= 0:
+    delay = max(0.0, floatConfig("NICO_REQUEST_DELAY", 1.0))
+    if delay <= 0:
         return
-    sleep(NICO_REQUEST_DELAY * uniform(0.9, 1.1))
+    sleep(delay * uniform(0.9, 1.1))
 
 def get_layout_settings() -> dict:
     """環境変数（またはDBから反映された値）から最新のレイアウト・音量設定を動的に生成します。"""
@@ -119,7 +122,7 @@ def getCurrent(liveId: str, session: Session) -> Optional[str]:
     logger = getLogger(__name__ + ".getCurrent")
     for attempt in range(GET_CURRENT_500_RETRIES):
         nicovideo_delay()
-        resp = get(url.format(liveId), cookies=session.cookie)
+        resp = get(url.format(liveId), cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
         if resp.status_code == 401:
             session.login()
             raise ReLoggedIn("L10 ログインセッション更新")
@@ -153,7 +156,7 @@ def getCurrent(liveId: str, session: Session) -> Optional[str]:
 def stop(liveId: str, session: Session):
     url = _quote_bot_uri()
     nicovideo_delay()
-    resp = delete(url.format(liveId), cookies=session.cookie)
+    resp = delete(url.format(liveId), cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if resp.status_code == 401:
         session.login()
         raise ReLoggedIn("L11 ログインセッション更新")
@@ -163,31 +166,39 @@ def stop(liveId: str, session: Session):
     resp.raise_for_status()
 
 
-@retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".checkNgTag"))
-def checkNgTag(videoId: str, ngTags: set, ngTagsExact: set = None) -> bool:
-    url = "https://ext.nicovideo.jp/api/getthumbinfo/{0}"
-    nicovideo_delay()
-    resp = get(url.format(videoId))
-    resp.raise_for_status()
-    videoThumbInfo = ET.fromstring(resp.text)
-    tagsElement = videoThumbInfo.findall(".//tag")
-    tags = [x.text for x in tagsElement if x.text]
+def hasNgTag(video_tags: Iterable[str], ngTags: set, ngTagsExact: set = None) -> bool:
+    tags = [t.strip() for t in video_tags if isinstance(t, str) and t.strip()]
     tags_set = set(tags)
-    
+
     # 完全一致でのNGチェック
     if ngTagsExact:
-        if len(ngTagsExact & tags_set) > 0:
-            return False
-            
+        clean_exact = {t.strip() for t in ngTagsExact if isinstance(t, str) and t.strip()}
+        if len(clean_exact & tags_set) > 0:
+            return True
+
     # 部分一致でのNGチェック
-    for ng_tag in ngTags:
+    for ng_tag in ngTags or ():
+        if not isinstance(ng_tag, str):
+            continue
         clean_ng_tag = ng_tag.strip()
         if not clean_ng_tag:
             continue
         for tag in tags:
             if clean_ng_tag in tag:
-                return False
-    return True
+                return True
+    return False
+
+
+@retry(NetworkErrors, tries=5, delay=1, backoff=2, logger=getLogger(__name__ + ".checkNgTag"))
+def checkNgTag(videoId: str, ngTags: set, ngTagsExact: set = None) -> bool:
+    url = "https://ext.nicovideo.jp/api/getthumbinfo/{0}"
+    nicovideo_delay()
+    resp = get(url.format(videoId), timeout=DEFAULT_TIMEOUT)
+    resp.raise_for_status()
+    videoThumbInfo = ET.fromstring(resp.text)
+    tagsElement = videoThumbInfo.findall(".//tag")
+    tags = [x.text for x in tagsElement if x.text]
+    return not hasNgTag(tags, ngTags, ngTagsExact)
 
 
 @retry(NetworkErrors, tries=3, delay=1, backoff=2, logger=getLogger(__name__ + ".getThumbInfo"))
@@ -245,7 +256,7 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
     # NOTE - 戻り値: (引用可能性, 動画長, 紹介メッセージ)
     url = "https://services-eapi.spi.nicovideo.jp/v1/tools/live/quote/services/video/contents/{0}"
     nicovideo_delay()
-    resp = get(url.format(videoId), cookies=session.cookie)
+    resp = get(url.format(videoId), cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if resp.status_code == 401:
         session.login()
         raise ReLoggedIn("L12 ログインセッション更新")
@@ -253,7 +264,12 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
         return (False, timedelta(seconds=0), "ERROR")
     resp.raise_for_status()
     videoData: Dict[str, Any] = dict(resp.json()).get("data", {})
-    if boolConfig("USE_OLD_VINFO_API", False):
+    raw_old_api = str(config("USE_OLD_VIDEO_API", default="")).strip()
+    if raw_old_api != "":
+        use_old_video_api = raw_old_api.lower() in ("1", "true", "t", "y", "yes", "on")
+    else:
+        use_old_video_api = boolConfig("USE_OLD_VINFO_API", False)
+    if use_old_video_api:
         # NOTE - This is old api
         global N_Q_GVI_WARNED_OLD_API
         if not N_Q_GVI_WARNED_OLD_API:
@@ -264,7 +280,7 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
     else:
         url = "https://services-eapi.spi.nicovideo.jp/v1/services/select_content/video/{0}"
         nicovideo_delay()
-        resp = get(url.format(videoId), cookies=session.cookie)
+        resp = get(url.format(videoId), cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
         if resp.status_code == 401:
             session.login()
             raise ReLoggedIn("L15 ログインセッション更新")
@@ -287,7 +303,7 @@ def getVideoInfo(videoId: str, session: Session, ngTags: set, ngTagsExact: set =
 
 
 @retry(NetworkErrors, tries=10, delay=5, backoff=2, logger=getLogger(__name__ + ".once"))
-def once(liveId: str, videoId: str, session: Session, *, skip_stop: bool = False) -> timedelta:
+def once(liveId: str, videoId: str, session: Session, *, skip_stop: bool = False, known_length: Optional[timedelta] = None) -> timedelta:
     if not skip_stop:
         stop(liveId, session)
 
@@ -303,12 +319,13 @@ def once(liveId: str, videoId: str, session: Session, *, skip_stop: bool = False
     }
     sleep(1.5)
     nicovideo_delay()
-    resp = post(url.format(liveId), json=payload, cookies=session.cookie)
+    resp = post(url.format(liveId), json=payload, cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if resp.status_code == 409:
         resp = patch(
             (url + "/contents").format(liveId),
             json={"contents": [{"id": videoId, "type": "video"}]},
-            cookies=session.cookie
+            cookies=session.cookie,
+            timeout=DEFAULT_TIMEOUT
         )
     if resp.status_code == 401:
         session.login()
@@ -327,6 +344,8 @@ def once(liveId: str, videoId: str, session: Session, *, skip_stop: bool = False
         raise RetryRequired("W01 引用拒否発生")
 
     resp.raise_for_status()
+    if known_length is not None:
+        return known_length
     postedVideoLength = getVideoInfo(videoId, session, set())[1]
     return postedVideoLength
 
@@ -345,7 +364,7 @@ def setLoop(liveId: str, session: Session):
         "layout": get_layout_settings(),
         "repeat": True
     }
-    resp = patch(url.format(liveId), json=payload, cookies=session.cookie)
+    resp = patch(url.format(liveId), json=payload, cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if resp.status_code == 401:
         session.login()
         raise ReLoggedIn("L14 ログインセッション更新")

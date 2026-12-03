@@ -26,18 +26,27 @@ from pathlib import Path
 
 import httpx
 from requests.cookies import RequestsCookieJar
-from retry import retry
 from decouple import AutoConfig
 from os import getcwd
 
 class ReLoginRequested(Exception):
     pass
 
+
+class AuthenticationError(RuntimeError):
+    pass
+
+
 config = AutoConfig(getcwd())
 # レビュー3: トランスポート層の全エラーに対応するため httpx.RequestError を指定
 NetworkErrors = (httpx.RequestError, httpx.HTTPStatusError, ReLoginRequested)
-UserAgent = str(config("NUCOSEN_UA_PREFIX", default="anonymous")
-                ) + " / NUCOSen Automatic Login"
+
+
+def get_user_agent() -> str:
+    return str(config("NUCOSEN_UA_PREFIX", default="anonymous")) + " / NUCOSen Automatic Login"
+
+
+UserAgent = get_user_agent()
 
 @dataclass
 class Session(object):
@@ -49,13 +58,12 @@ class Session(object):
     # レビュー2: requests を使う live.py / quote.py との完全なCookie受け渡し互換性を維持するため、RequestsCookieJar に戻します
     cookie: Optional[RequestsCookieJar] = None
 
-    @retry(NetworkErrors, tries=3, delay=1, backoff=2, logger=getLogger(__name__ + ".login"))
     def login(self):
         getLogger(__name__).error("Cookie以外の旧来のログイン方法（ID/パスワード）は現在無効化されています。")
-        raise RuntimeError("Cloudflare Turnstile対策のため、ID/パスワードでの自動ログインは無効化されています。ブラウザから新しいCookieをエクスポートし、Cookieファイルとして保存して再実行してください。")
+        raise AuthenticationError("Cloudflare Turnstile対策のため、ID/パスワードでの自動ログインは無効化されています。ブラウザから新しいCookieをエクスポートし、Cookieファイルとして保存して再実行してください。")
 
     def __mfa_login(self, resp: httpx.Response, header):
-        raise RuntimeError("MFAログインも現在無効化されています。")
+        raise AuthenticationError("MFAログインも現在無効化されています。")
 
     def _auto_save_cookie(self):
         cookie_file = config("NICO_COOKIE_FILE", default="")
@@ -69,10 +77,14 @@ class Session(object):
         # NOTE - X-niconico-sessionなどに使用
         if self.cookie is None:
             return None
-        # RequestsCookieJar は __contains__ をサポートしているためそのまま判定可能です
-        if "user_session" not in self.cookie:
-            return None
-        return self.cookie["user_session"]
+        fallback_value: Optional[str] = None
+        for cookie in self.cookie:
+            if cookie.name == "user_session":
+                if cookie.domain == ".nicovideo.jp":
+                    return cookie.value
+                if fallback_value is None:
+                    fallback_value = cookie.value
+        return fallback_value
 
     @classmethod
     def from_access_token(cls, access_token: str, mail_tel: str = "", password: str = "", mfa_token: str = "", user_agent: str = UserAgent):
