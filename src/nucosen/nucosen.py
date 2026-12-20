@@ -64,8 +64,10 @@ _SETTINGS_KEYS = {
     "PICKUP_PREPARE_TIME", "PICKUP_START_TIME", "PICKUP_END_TIME",
     "PICKUP_LIMIT", "PICKUP_MODE_ACTIVE", "PICKUP_MAX_AGE_HOURS", "PICKUP_FORCE_PREPARE",
     "PICKUP_AUTO_STATE",
+    "BOT_MANAGED_LIVE_IDS",
 }
 PICKUP_AUTO_STATE_KEY = "PICKUP_AUTO_STATE"
+BOT_MANAGED_LIVE_IDS_KEY = "BOT_MANAGED_LIVE_IDS"
 _REQUIRED_SETTINGS = {"LIVE_TITLE", "COMMUNITY", "TAGS", "REQTAGS"}
 _SENSITIVE_SETTINGS = {"DISCORD_VIDEOINFO_WEBHOOK"}
 
@@ -363,6 +365,292 @@ def _send_logging_discord_message(config, message: str, logger) -> None:
         logger.warning("イベントピックアップ通知のDiscord送信に失敗しました: %s", err)
 
 
+class BotManagedLiveStore:
+    """Botが自動予約した放送枠IDと時刻範囲をDB(SETTINGS_URL)へ永続化し、スレッドセーフに管理する。"""
+
+    _MAX_ENTRIES = 50
+    _EXPIRE_GRACE = timedelta(hours=24)
+
+    def __init__(self, config=None, logger=None) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, str | None]] = {}
+        self._last_raw = ""
+        if config is not None:
+            self.refresh_from_config(config, logger=logger)
+
+    @staticmethod
+    def _parse_iso_utc(raw: str | None) -> datetime | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _parse_entries(cls, raw: str, logger=None) -> dict[str, dict[str, str | None]]:
+        if not raw or not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw)
+        except Exception as err:
+            if logger is not None:
+                logger.warning("BOT_MANAGED_LIVE_IDS の解析に失敗しました: %s", err)
+            return {}
+        if not isinstance(data, list):
+            if logger is not None:
+                logger.warning("BOT_MANAGED_LIVE_IDS の形式が不正です（配列を想定）")
+            return {}
+
+        parsed: dict[str, dict[str, str | None]] = {}
+        for item in data:
+            if isinstance(item, str):
+                lid = item.strip()
+                if lid:
+                    parsed[lid] = {"id": lid, "start_utc": None, "end_utc": None}
+            elif isinstance(item, dict):
+                lid = str(item.get("id") or "").strip()
+                if not lid:
+                    continue
+                start_dt = cls._parse_iso_utc(item.get("start_utc"))
+                end_dt = cls._parse_iso_utc(item.get("end_utc"))
+                parsed[lid] = {
+                    "id": lid,
+                    "start_utc": start_dt.isoformat() if start_dt else None,
+                    "end_utc": end_dt.isoformat() if end_dt else None,
+                }
+        return parsed
+
+    @classmethod
+    def _serialize_entries(cls, entries: dict[str, dict[str, str | None]]) -> str:
+        items = list(entries.values())
+        if len(items) > cls._MAX_ENTRIES:
+            items = items[-cls._MAX_ENTRIES :]
+        return json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+
+    def _persist_locked(self, database, logger=None) -> None:
+        if len(self._entries) > self._MAX_ENTRIES:
+            keys_to_keep = list(self._entries.keys())[-self._MAX_ENTRIES :]
+            self._entries = {k: self._entries[k] for k in keys_to_keep}
+        serialized = self._serialize_entries(self._entries)
+        self._last_raw = serialized
+        os.environ[BOT_MANAGED_LIVE_IDS_KEY] = serialized
+        if database is None:
+            return
+        try:
+            database.publish_settings({BOT_MANAGED_LIVE_IDS_KEY: serialized})
+        except Exception as err:
+            if logger is not None:
+                logger.warning("BOT_MANAGED_LIVE_IDS のDB永続化に失敗しました: %s", err)
+
+    def refresh_from_config(self, config, logger=None) -> None:
+        if config is None:
+            return
+        raw = str(config(BOT_MANAGED_LIVE_IDS_KEY, default="") or "")
+        with self._lock:
+            if raw == self._last_raw:
+                return
+            self._entries = self._parse_entries(raw, logger=logger)
+            self._last_raw = raw
+
+    def ids(self) -> set[str]:
+        with self._lock:
+            return set(self._entries.keys())
+
+    def contains(self, live_id: str) -> bool:
+        cleaned = (live_id or "").strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            return cleaned in self._entries
+
+    def record(
+        self,
+        live_ids,
+        *,
+        session=None,
+        database=None,
+        now_utc: datetime | None = None,
+        logger=None,
+    ) -> None:
+        cleaned_ids = [
+            lid.strip()
+            for lid in (live_ids or ())
+            if isinstance(lid, str) and lid.strip()
+        ]
+        if not cleaned_ids:
+            return
+
+        fetched_ranges: dict[str, tuple[str | None, str | None]] = {}
+        if session is not None:
+            for lid in cleaned_ids:
+                try:
+                    info = live.getProgramInfo(lid, session)
+                except sessionCookie.AuthenticationError:
+                    raise
+                except Exception as err:
+                    if logger is not None:
+                        logger.warning("予約枠(%s)の時刻情報取得に失敗しました: %s", lid, err)
+                    info = None
+                time_range = live.parse_program_time_range(info)
+                if time_range is not None:
+                    fetched_ranges[lid] = (
+                        time_range[0].isoformat(),
+                        time_range[1].isoformat(),
+                    )
+                else:
+                    start_dt = live.parse_program_start_time(info)
+                    fetched_ranges[lid] = (
+                        start_dt.isoformat() if start_dt else None,
+                        None,
+                    )
+
+        base_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = base_now - self._EXPIRE_GRACE
+        with self._lock:
+            for lid in list(self._entries.keys()):
+                end_dt = self._parse_iso_utc(self._entries[lid].get("end_utc"))
+                if end_dt is not None and end_dt <= cutoff:
+                    del self._entries[lid]
+            for lid in cleaned_ids:
+                existing = self._entries.get(lid, {"id": lid, "start_utc": None, "end_utc": None})
+                start_iso, end_iso = fetched_ranges.get(
+                    lid, (existing.get("start_utc"), existing.get("end_utc"))
+                )
+                self._entries[lid] = {
+                    "id": lid,
+                    "start_utc": start_iso or existing.get("start_utc"),
+                    "end_utc": end_iso or existing.get("end_utc"),
+                }
+            self._persist_locked(database, logger=logger)
+
+    def prune_invalid_and_expired(
+        self,
+        *,
+        session=None,
+        database=None,
+        now_utc: datetime | None = None,
+        logger=None,
+    ) -> list[dict[str, str | None]]:
+        base_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        changed = False
+        with self._lock:
+            snapshot = {k: dict(v) for k, v in self._entries.items()}
+
+        remove_ids: set[str] = set()
+        updates: dict[str, dict[str, str | None]] = {}
+
+        for lid, entry in snapshot.items():
+            end_dt = self._parse_iso_utc(entry.get("end_utc"))
+            if end_dt is not None and end_dt <= base_now:
+                remove_ids.add(lid)
+                continue
+            if session is None:
+                continue
+            try:
+                info = live.getProgramInfo(lid, session)
+            except sessionCookie.AuthenticationError:
+                raise
+            except Exception as err:
+                if logger is not None:
+                    logger.warning("Bot予約枠(%s)の生存確認に失敗しました: %s", lid, err)
+                continue
+            if info is None or live.is_program_ended(info):
+                remove_ids.add(lid)
+                continue
+            time_range = live.parse_program_time_range(info)
+            if time_range is not None:
+                new_start = time_range[0].isoformat()
+                new_end = time_range[1].isoformat()
+                if time_range[1] <= base_now:
+                    remove_ids.add(lid)
+                    continue
+                if entry.get("start_utc") != new_start or entry.get("end_utc") != new_end:
+                    updates[lid] = {"id": lid, "start_utc": new_start, "end_utc": new_end}
+
+        with self._lock:
+            for lid in remove_ids:
+                if lid in self._entries:
+                    del self._entries[lid]
+                    changed = True
+            for lid, updated in updates.items():
+                if lid in self._entries and lid not in remove_ids:
+                    self._entries[lid] = updated
+                    changed = True
+            if changed:
+                self._persist_locked(database, logger=logger)
+            return [dict(v) for v in self._entries.values()]
+
+    def has_valid_future_reservation(
+        self,
+        *,
+        after_utc: datetime,
+        exclude_id: str | None = None,
+        session=None,
+        database=None,
+        now_utc: datetime | None = None,
+        logger=None,
+    ) -> str | None:
+        base_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        target_after = after_utc.astimezone(timezone.utc)
+        valid_entries = self.prune_invalid_and_expired(
+            session=session,
+            database=database,
+            now_utc=base_now,
+            logger=logger,
+        )
+        for entry in valid_entries:
+            lid = entry.get("id")
+            if not lid or (exclude_id and lid == exclude_id):
+                continue
+            end_dt = self._parse_iso_utc(entry.get("end_utc"))
+            if end_dt is not None and end_dt <= target_after:
+                continue
+            start_dt = self._parse_iso_utc(entry.get("start_utc"))
+            if start_dt is None or start_dt >= target_after - timedelta(minutes=1):
+                return lid
+        return None
+
+
+class OpsAlertDeduplicator:
+    """運営用Discord通知の同一キー重複送信を抑止する。"""
+
+    def __init__(self, max_keys: int = 500) -> None:
+        self._lock = threading.Lock()
+        self._max_keys = max(1, max_keys)
+        self._seen: collections.OrderedDict[tuple[str, str], None] = collections.OrderedDict()
+
+    def notify_once(
+        self,
+        category: str,
+        key: str,
+        message: str,
+        *,
+        config=None,
+        logger=None,
+    ) -> bool:
+        dedupe_key = (category, key)
+        with self._lock:
+            if dedupe_key in self._seen:
+                return False
+            self._seen[dedupe_key] = None
+            while len(self._seen) > self._max_keys:
+                self._seen.popitem(last=False)
+
+        log = logger or getLogger(__name__ + ".ops_alert")
+        # cli.py の DiscordHandler が WARNING 以上を自動送信するため INFO を使用して二重通知を防ぐ
+        log.info(message)
+        if config is not None:
+            _send_logging_discord_message(config, message, log)
+        return True
+
+
 class NewArrivalPickupCoordinator:
     """新着ピックアップモードの自動開始・終了・手動OFF復元・DB永続化を管理する。"""
 
@@ -500,6 +788,8 @@ class NewArrivalPickupCoordinator:
         live_id: str | None,
         session,
         logger,
+        *,
+        suppress_public_notifications: bool = False,
     ) -> None:
         if live_id and session is not None:
             try:
@@ -508,7 +798,11 @@ class NewArrivalPickupCoordinator:
                 raise
             except Exception as notify_err:
                 logger.warning("新着ピックアップ通知の送信に失敗しました: %s", notify_err)
-        if database is not None and hasattr(database, "publishPublicNotificationAsync"):
+        if (
+            not suppress_public_notifications
+            and database is not None
+            and hasattr(database, "publishPublicNotificationAsync")
+        ):
             try:
                 database.publishPublicNotificationAsync(
                     "pickup",
@@ -529,6 +823,7 @@ class NewArrivalPickupCoordinator:
         session=None,
         wake_preloader=None,
         logger=None,
+        suppress_public_notifications: bool = False,
     ) -> bool:
         """新着ピックアップ状態と終了時刻・手動OFF遷移を同期する。同期後のアクティブ状態を返す。"""
         log = logger or getLogger(__name__ + ".pickup")
@@ -594,7 +889,15 @@ class NewArrivalPickupCoordinator:
                 "【運営からのお知らせ】この動画をもちまして「新着ピックアップモード」を終了し、"
                 "通常運用（通常リクエストおよびランダム再生）に戻ります。ご視聴ありがとうございました！"
             )
-            self._publish_pickup_notification(database, "end", end_msg, live_id, session, log)
+            self._publish_pickup_notification(
+                database,
+                "end",
+                end_msg,
+                live_id,
+                session,
+                log,
+                suppress_public_notifications=suppress_public_notifications,
+            )
 
         return pickup_active
 
@@ -610,6 +913,7 @@ class NewArrivalPickupCoordinator:
         live_id: str | None,
         session,
         logger=None,
+        suppress_public_notifications: bool = False,
     ) -> bool:
         """開始条件を満たす場合に新着ピックアップを開始する。開始できたら True を返す。"""
         log = logger or getLogger(__name__ + ".pickup")
@@ -706,7 +1010,15 @@ class NewArrivalPickupCoordinator:
             "【運営からのお知らせ】次の動画より、前日のニコニコ新着動画をお届けする"
             "「新着ピックアップモード」を開始します！通常のリクエスト動画も割り込んで優先再生されます。"
         )
-        self._publish_pickup_notification(database, "start", start_msg, live_id, session, log)
+        self._publish_pickup_notification(
+            database,
+            "start",
+            start_msg,
+            live_id,
+            session,
+            log,
+            suppress_public_notifications=suppress_public_notifications,
+        )
         return True
 
     def stop_for_event_preemption(self, *, database, config, logger=None) -> None:
@@ -764,8 +1076,14 @@ class EventPickupCoordinator:
         event_pickup: live.EventPickupConfig,
         message: str,
         logger,
+        *,
+        suppress_public_notifications: bool = False,
     ) -> None:
-        if database is None or not hasattr(database, "publishPublicNotificationAsync"):
+        if (
+            suppress_public_notifications
+            or database is None
+            or not hasattr(database, "publishPublicNotificationAsync")
+        ):
             return
         try:
             payload = {
@@ -835,6 +1153,7 @@ class EventPickupCoordinator:
         wake_preloader=None,
         notify_discord=None,
         logger=None,
+        suppress_public_notifications: bool = False,
     ) -> live.EventPickupConfig | None:
         log = logger or getLogger(__name__ + ".event_pickup")
         try:
@@ -849,7 +1168,14 @@ class EventPickupCoordinator:
                 if previous is not None:
                     end_msg = _build_event_pickup_end_message(previous)
                     self._dispatch_discord(end_msg, config, notify_discord, log)
-                    self._publish_public_event(database, "end", previous, end_msg, log)
+                    self._publish_public_event(
+                        database,
+                        "end",
+                        previous,
+                        end_msg,
+                        log,
+                        suppress_public_notifications=suppress_public_notifications,
+                    )
                     self._dispatch_live_message(end_msg, live_id, session, log)
                 self._stop_new_arrival_pickup_if_active(database, config, log)
                 self._clear_non_priority_queue(database, wake_preloader, log)
@@ -862,7 +1188,14 @@ class EventPickupCoordinator:
                     _format_event_pickup_tags_summary(active_event),
                 )
                 self._dispatch_discord(start_msg, config, notify_discord, log)
-                self._publish_public_event(database, "start", active_event, start_msg, log)
+                self._publish_public_event(
+                    database,
+                    "start",
+                    active_event,
+                    start_msg,
+                    log,
+                    suppress_public_notifications=suppress_public_notifications,
+                )
                 self._dispatch_live_message(start_msg, live_id, session, log)
             elif active_event is not None and previous is not None and (
                 previous.tags != active_event.tags
@@ -879,14 +1212,28 @@ class EventPickupCoordinator:
                 )
                 log.info(update_msg)
                 self._dispatch_discord(update_msg, config, notify_discord, log)
-                self._publish_public_event(database, "update", active_event, update_msg, log)
+                self._publish_public_event(
+                    database,
+                    "update",
+                    active_event,
+                    update_msg,
+                    log,
+                    suppress_public_notifications=suppress_public_notifications,
+                )
             elif active_event is None and previous is not None:
                 self.current_event = None
                 self._clear_non_priority_queue(database, wake_preloader, log)
                 end_msg = _build_event_pickup_end_message(previous)
                 log.info("イベントピックアップモードを終了しました: %s", previous.event_name or previous.slot_key)
                 self._dispatch_discord(end_msg, config, notify_discord, log)
-                self._publish_public_event(database, "end", previous, end_msg, log)
+                self._publish_public_event(
+                    database,
+                    "end",
+                    previous,
+                    end_msg,
+                    log,
+                    suppress_public_notifications=suppress_public_notifications,
+                )
                 self._dispatch_live_message(end_msg, live_id, session, log)
 
             if live_id and session is not None and self._pending_live_messages:
@@ -913,6 +1260,7 @@ def start_queue_preloader(
     notify_discord=None,
     pickup_transition_lock: threading.Lock | None = None,
     pickup_coordinator: NewArrivalPickupCoordinator | None = None,
+    suppress_public_notifications_getter=None,
 ):
     """キューの残り登録数をバックグラウンドスレッドで常に監視・補充する preloader を開始します。"""
     def _get_cooldown_snapshot() -> list[str]:
@@ -934,6 +1282,11 @@ def start_queue_preloader(
         while True:
             try:
                 live_id_for_notify = current_live_id_getter() if current_live_id_getter is not None else None
+                suppress_public = (
+                    bool(suppress_public_notifications_getter())
+                    if suppress_public_notifications_getter is not None
+                    else False
+                )
                 if event_coordinator is not None:
                     active_event = event_coordinator.sync(
                         live_id=live_id_for_notify,
@@ -943,6 +1296,7 @@ def start_queue_preloader(
                         wake_preloader=wake_event,
                         notify_discord=notify_discord,
                         logger=logger,
+                        suppress_public_notifications=suppress_public,
                     )
                 else:
                     try:
@@ -958,6 +1312,7 @@ def start_queue_preloader(
                         session=session,
                         wake_preloader=wake_event,
                         logger=logger,
+                        suppress_public_notifications=suppress_public,
                     )
                 else:
                     pickup_active = _is_pickup_active()
@@ -1265,7 +1620,13 @@ def start_settings_reloader(
                             should_wake_preloader = True
                         if (
                             key in _SENSITIVE_SETTINGS
-                            or key in ("RESERVE_CALENDAR", "RESERVE_BLACKOUTS", PICKUP_AUTO_STATE_KEY)
+                            or key
+                            in (
+                                "RESERVE_CALENDAR",
+                                "RESERVE_BLACKOUTS",
+                                PICKUP_AUTO_STATE_KEY,
+                                BOT_MANAGED_LIVE_IDS_KEY,
+                            )
                         ):
                             updated_keys.append(f"{key}: updated")
                         else:
@@ -1327,11 +1688,36 @@ def _get_existing_quote(live_id, session, is_fresh_frame, logger):
     return quote.getCurrent(live_id, session)
 
 
-def _should_skip_live_frame(live_id: str, session, logger) -> bool:
-    if not live.isBotManagedLive(live_id, session):
-        logger.info("配信枠 (%s) はBot管理外の配信のため、操作をスキップして待機します。", live_id)
+def _should_skip_live_frame(
+    live_id: str,
+    session,
+    logger,
+    *,
+    managed_live_store: BotManagedLiveStore | None = None,
+    expected_title: str | None = None,
+    on_non_bot_detected=None,
+    program_info: dict | None = None,
+) -> bool:
+    managed_ids = managed_live_store.ids() if managed_live_store is not None else ()
+    is_managed, reason, info = live.evaluate_bot_managed_live(
+        live_id,
+        session,
+        managed_live_ids=managed_ids,
+        expected_title=expected_title,
+        info=program_info,
+    )
+    if not is_managed:
+        logger.info(
+            "配信枠 (%s) はBot管理外の配信のため、操作をスキップして待機します。理由: %s",
+            live_id,
+            reason,
+        )
+        if on_non_bot_detected is not None:
+            on_non_bot_detected(live_id, reason, info)
         return True
-    start_time = live.getStartTime(live_id, session)
+    start_time = live.parse_program_start_time(info)
+    if start_time is None:
+        start_time = live.getStartTime(live_id, session)
     if live.is_blackout_time(start_time):
         logger.info(
             "配信枠 (%s) は放送休止期間中の枠 (%s) のため、操作をスキップして待機します。",
@@ -1364,9 +1750,14 @@ def start_reservation_monitor(
     auto_reserved_ids: set[str] | None = None,
     auto_reserved_lock: threading.Lock | None = None,
     database=None,
+    managed_live_store: BotManagedLiveStore | None = None,
+    on_non_bot_detected=None,
+    on_slot_skipped=None,
 ):
     """Reserve the next slot before the current live ends."""
     def _is_auto_reserved(live_id: str) -> bool:
+        if managed_live_store is not None and managed_live_store.contains(live_id):
+            return True
         if auto_reserved_ids is None:
             return False
         if auto_reserved_lock is not None:
@@ -1374,7 +1765,14 @@ def start_reservation_monitor(
                 return live_id in auto_reserved_ids
         return live_id in auto_reserved_ids
 
-    def _record_auto_reserved(live_ids: list[str]) -> None:
+    def _record_auto_reserved(live_ids: list[str], monitor_logger) -> None:
+        if managed_live_store is not None:
+            managed_live_store.record(
+                live_ids,
+                session=session,
+                database=database,
+                logger=monitor_logger,
+            )
         if auto_reserved_ids is None:
             return
         cleaned = [lid.strip() for lid in live_ids if isinstance(lid, str) and lid.strip()]
@@ -1385,6 +1783,7 @@ def start_reservation_monitor(
                 auto_reserved_ids.update(cleaned)
         else:
             auto_reserved_ids.update(cleaned)
+
     def monitor_loop():
         monitor_logger = getLogger(__name__ + ".reservation_monitor")
         monitor_logger.info("次枠予約監視スレッドを開始しました (確認間隔: 15秒)")
@@ -1399,6 +1798,11 @@ def start_reservation_monitor(
                     time.sleep(15)
                     continue
 
+                if managed_live_store is not None:
+                    managed_live_store.refresh_from_config(config, monitor_logger)
+                managed_ids = managed_live_store.ids() if managed_live_store is not None else ()
+                expected_title = config("LIVE_TITLE", default="")
+
                 current_id, next_id = live.getLives(session)
                 now = datetime.now(timezone.utc)
                 if current_id is None:
@@ -1407,46 +1811,119 @@ def start_reservation_monitor(
                     time.sleep(15)
                     continue
 
-                if not live.isBotManagedLive(current_id, session):
+                current_is_bot, current_reason, current_info = live.evaluate_bot_managed_live(
+                    current_id,
+                    session,
+                    managed_live_ids=managed_ids,
+                    expected_title=expected_title,
+                )
+                if not current_is_bot:
+                    if on_non_bot_detected is not None:
+                        on_non_bot_detected(current_id, current_reason, current_info)
                     reserved_for_current = None
                     last_mismatch = None
                     time.sleep(15)
                     continue
 
                 if next_id is not None:
-                    reserved_for_current = None
-                    if _is_auto_reserved(next_id) or not live.isBotManagedLive(next_id, session):
-                        last_mismatch = None
+                    next_is_bot, next_reason, next_info = live.evaluate_bot_managed_live(
+                        next_id,
+                        session,
+                        managed_live_ids=managed_ids,
+                        expected_title=expected_title,
+                    )
+                    if next_is_bot:
+                        reserved_for_current = None
+                        if _is_auto_reserved(next_id):
+                            last_mismatch = None
+                            time.sleep(15)
+                            continue
+                        try:
+                            expected_start_no_lead, _ = live.getNextReservationSlot(
+                                now=now, include_lead_time=False
+                            )
+                        except live.NoReservationSlotError:
+                            expected_start_no_lead = None
+                        try:
+                            expected_start_with_lead, _ = live.getNextReservationSlot(
+                                now=now, include_lead_time=True
+                            )
+                        except live.NoReservationSlotError:
+                            expected_start_with_lead = None
+                        actual_start = live.parse_program_start_time(next_info)
+                        if actual_start is None:
+                            actual_start = live.getStartTime(next_id, session)
+                        if actual_start not in (expected_start_no_lead, expected_start_with_lead):
+                            mismatch = (current_id, next_id, expected_start_no_lead, actual_start)
+                            if mismatch != last_mismatch:
+                                message = _build_reservation_mismatch_message(
+                                    next_id, expected_start_no_lead, actual_start
+                                )
+                                try:
+                                    live.showMessage(current_id, message, session)
+                                except live.NetworkErrors + (RuntimeError, ValueError) as err:
+                                    monitor_logger.error(
+                                        "次枠の不一致通知に失敗しました: %s", err
+                                    )
+                                last_mismatch = mismatch
+                        else:
+                            last_mismatch = None
                         time.sleep(15)
                         continue
-                    try:
-                        expected_start_no_lead, _ = live.getNextReservationSlot(
-                            now=now, include_lead_time=False
+
+                    # next_id が非NUCOSenの事前予約枠の場合、重複しないスロットであれば自動予約を継続する
+                    last_mismatch = None
+                    if on_non_bot_detected is not None:
+                        on_non_bot_detected(next_id, next_reason, next_info)
+                    if reserved_for_current == current_id:
+                        time.sleep(15)
+                        continue
+
+                    current_end = live.getEndTime(current_id, session)
+                    if managed_live_store is not None:
+                        existing_future_id = managed_live_store.has_valid_future_reservation(
+                            after_utc=current_end,
+                            exclude_id=current_id,
+                            session=session,
+                            database=database,
+                            now_utc=now,
+                            logger=monitor_logger,
                         )
-                    except live.NoReservationSlotError:
-                        expected_start_no_lead = None
-                    try:
-                        expected_start_with_lead, _ = live.getNextReservationSlot(
-                            now=now, include_lead_time=True
-                        )
-                    except live.NoReservationSlotError:
-                        expected_start_with_lead = None
-                    actual_start = live.getStartTime(next_id, session)
-                    if actual_start not in (expected_start_no_lead, expected_start_with_lead):
-                        mismatch = (current_id, next_id, expected_start_no_lead, actual_start)
-                        if mismatch != last_mismatch:
-                            message = _build_reservation_mismatch_message(
-                                next_id, expected_start_no_lead, actual_start
+                        if existing_future_id is not None:
+                            monitor_logger.debug(
+                                "DB登録済みの将来Bot予約枠 (%s) が存在するため二重予約をスキップします。",
+                                existing_future_id,
                             )
-                            try:
-                                live.showMessage(current_id, message, session)
-                            except live.NetworkErrors + (RuntimeError, ValueError) as err:
-                                monitor_logger.error(
-                                    "次枠の不一致通知に失敗しました: %s", err
-                                )
-                            last_mismatch = mismatch
-                    else:
-                        last_mismatch = None
+                            reserved_for_current = current_id
+                            time.sleep(15)
+                            continue
+
+                    try:
+                        lead_minutes = max(0, int(config("RESERVE_MIN_LEAD_MINUTES", default="5")))
+                    except (TypeError, ValueError):
+                        lead_minutes = 5
+                    trigger_minutes = max(live.RESERVE_BEFORE_END_MINUTES, lead_minutes + 1)
+                    if live.shouldReserveNextLive(current_end, now, minutes_before_end=trigger_minutes):
+                        time_range = live.parse_program_time_range(next_info)
+                        blocked_intervals = [time_range] if time_range else None
+                        reserved_live_ids = live.reserveLive(
+                            title=config("LIVE_TITLE"),
+                            communityId=config("COMMUNITY"),
+                            tags=config("TAGS").split(","),
+                            session=session,
+                            blocked_intervals=blocked_intervals,
+                            on_slot_skipped=on_slot_skipped,
+                        )
+                        if reserved_live_ids:
+                            reserved_for_current = current_id
+                            _record_auto_reserved(reserved_live_ids, monitor_logger)
+                            _notify_reserved_slots(
+                                current_id,
+                                reserved_live_ids,
+                                session,
+                                monitor_logger,
+                                database=database,
+                            )
                     time.sleep(15)
                     continue
 
@@ -1470,7 +1947,7 @@ def start_reservation_monitor(
                     )
                     if reserved_live_ids:
                         reserved_for_current = current_id
-                        _record_auto_reserved(reserved_live_ids)
+                        _record_auto_reserved(reserved_live_ids, monitor_logger)
                         _notify_reserved_slots(
                             current_id, reserved_live_ids, session, monitor_logger, database=database
                         )
@@ -1597,12 +2074,60 @@ def run():
         pickup_transition_lock = threading.Lock()
         auto_reserved_ids: set[str] = set()
         auto_reserved_lock = threading.Lock()
+        managed_live_store = BotManagedLiveStore(config=config, logger=logger)
+        alert_deduper = OpsAlertDeduplicator()
         pickup_coordinator = NewArrivalPickupCoordinator(
             config=config,
             pickup_transition_lock=pickup_transition_lock,
         )
         event_coordinator = EventPickupCoordinator(pickup_coordinator=pickup_coordinator)
         current_live_id_ref: list[str | None] = [None]
+        non_bot_live_active_ref: list[bool] = [False]
+
+        def on_non_bot_detected(live_id: str, reason: str, info: dict | None) -> None:
+            title_text = str((info or {}).get("title") or "不明").strip() or "不明"
+            start_dt = live.parse_program_start_time(info)
+            start_text = live.format_local_datetime(start_dt) if start_dt else "不明"
+            alert_msg = (
+                f"【Bot管理外枠を検知】枠ID: {live_id} / 開始: {start_text} / "
+                f"タイトル: {title_text} / 理由: {reason}"
+            )
+            alert_deduper.notify_once(
+                "non_bot_live",
+                f"{live_id}:{reason}",
+                alert_msg,
+                config=config,
+                logger=logger,
+            )
+
+        def on_slot_skipped(
+            slot_start: datetime,
+            slot_end: datetime,
+            blocked_start: datetime | None,
+            blocked_end: datetime | None,
+        ) -> None:
+            slot_text = (
+                f"{live.format_local_datetime(slot_start)} 〜 "
+                f"{live.format_local_datetime(slot_end)}"
+            )
+            if blocked_start is not None and blocked_end is not None:
+                reason_text = (
+                    f"非Bot予約枠 ({live.format_local_datetime(blocked_start)} 〜 "
+                    f"{live.format_local_datetime(blocked_end)}) と重複"
+                )
+            else:
+                reason_text = "既存予約枠との重複応答"
+            alert_msg = (
+                f"【予約スロットをスキップ】候補: {slot_text} / 理由: {reason_text}。"
+                "重複しない次のスロットを探します。"
+            )
+            alert_deduper.notify_once(
+                "slot_skipped",
+                f"{slot_start.isoformat()}:{reason_text}",
+                alert_msg,
+                config=config,
+                logger=logger,
+            )
 
         # 起動時に自動ピックアップ状態の期限超過や手動OFF残りを同期
         pickup_coordinator.sync(
@@ -1632,6 +2157,7 @@ def run():
             notify_discord=_notify_event_discord,
             pickup_transition_lock=pickup_transition_lock,
             pickup_coordinator=pickup_coordinator,
+            suppress_public_notifications_getter=lambda: non_bot_live_active_ref[0],
         )
 
         # バックグラウンドで新着ピックアップキュー準備スレッドを起動
@@ -1655,6 +2181,9 @@ def run():
             auto_reserved_ids=auto_reserved_ids,
             auto_reserved_lock=auto_reserved_lock,
             database=database,
+            managed_live_store=managed_live_store,
+            on_non_bot_detected=on_non_bot_detected,
+            on_slot_skipped=on_slot_skipped,
         )
 
         comment_request_stop = None
@@ -1663,6 +2192,8 @@ def run():
         previous_live_id = None
         while True:
             is_fresh_frame = False
+            managed_live_store.refresh_from_config(config, logger)
+            expected_title = config("LIVE_TITLE", default="")
             logger.debug("現枠・次枠の確保開始")
             liveIDs = live.getLives(session)
             if previous_live_id is not None and liveIDs[0] == previous_live_id:
@@ -1672,10 +2203,21 @@ def run():
                     liveIDs = live.getLives(session)
                     if liveIDs[0] != previous_live_id:
                         break
-            if liveIDs[0] is not None and _should_skip_live_frame(liveIDs[0], session, logger):
+            if liveIDs[0] is not None and _should_skip_live_frame(
+                liveIDs[0],
+                session,
+                logger,
+                managed_live_store=managed_live_store,
+                expected_title=expected_title,
+                on_non_bot_detected=on_non_bot_detected,
+            ):
+                non_bot_live_active_ref[0] = True
+                current_live_id_ref[0] = None
                 clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
                 continue
             if liveIDs[0] is None:
+                non_bot_live_active_ref[0] = False
+                current_live_id_ref[0] = None
                 if liveIDs[1] is None:
                     logger.warning("W0L 枠未検出")
                     if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
@@ -1684,9 +2226,16 @@ def run():
                             title=config("LIVE_TITLE"),
                             communityId=config("COMMUNITY"),
                             tags=config("TAGS").split(","),
-                            session=session
+                            session=session,
+                            on_slot_skipped=on_slot_skipped,
                         )
                         if reserved:
+                            managed_live_store.record(
+                                reserved,
+                                session=session,
+                                database=database,
+                                logger=logger,
+                            )
                             with auto_reserved_lock:
                                 auto_reserved_ids.update(
                                     lid.strip() for lid in reserved if isinstance(lid, str) and lid.strip()
@@ -1706,10 +2255,99 @@ def run():
                 nextLive: str | None = liveIDs[0] or liveIDs[1]
                 if nextLive is None:
                     raise Exception("V10 予約確認エラー")
-                if _should_skip_live_frame(nextLive, session, logger):
+                next_is_bot, next_reason, next_info = live.evaluate_bot_managed_live(
+                    nextLive,
+                    session,
+                    managed_live_ids=managed_live_store.ids(),
+                    expected_title=expected_title,
+                )
+                if not next_is_bot:
+                    on_non_bot_detected(nextLive, next_reason, next_info)
+                    if config_bool("NUCOSEN_AUTO_RESERVE", default=True):
+                        now_utc = datetime.now(timezone.utc)
+                        existing_future_id = managed_live_store.has_valid_future_reservation(
+                            after_utc=now_utc,
+                            session=session,
+                            database=database,
+                            now_utc=now_utc,
+                            logger=logger,
+                        )
+                        if existing_future_id is None:
+                            time_range = live.parse_program_time_range(next_info)
+                            blocked_intervals = [time_range] if time_range else None
+                            reserved = live.reserveLive(
+                                title=config("LIVE_TITLE"),
+                                communityId=config("COMMUNITY"),
+                                tags=config("TAGS").split(","),
+                                session=session,
+                                blocked_intervals=blocked_intervals,
+                                on_slot_skipped=on_slot_skipped,
+                            )
+                            if reserved:
+                                managed_live_store.record(
+                                    reserved,
+                                    session=session,
+                                    database=database,
+                                    logger=logger,
+                                )
+                                with auto_reserved_lock:
+                                    auto_reserved_ids.update(
+                                        lid.strip()
+                                        for lid in reserved
+                                        if isinstance(lid, str) and lid.strip()
+                                    )
+                                pending_reservation_notifications.extend(reserved)
+                                liveIDs = live.getLives(session)
+                                candidate_next = liveIDs[0] or liveIDs[1]
+                                if candidate_next and candidate_next != nextLive:
+                                    nextLive = candidate_next
+                                    next_is_bot, next_reason, next_info = (
+                                        live.evaluate_bot_managed_live(
+                                            nextLive,
+                                            session,
+                                            managed_live_ids=managed_live_store.ids(),
+                                            expected_title=expected_title,
+                                        )
+                                    )
+                                    if not next_is_bot:
+                                        on_non_bot_detected(nextLive, next_reason, next_info)
+                                        clock.waitUntil(
+                                            datetime.now(timezone.utc) + timedelta(minutes=1)
+                                        )
+                                        continue
+                                else:
+                                    clock.waitUntil(
+                                        datetime.now(timezone.utc) + timedelta(minutes=1)
+                                    )
+                                    continue
+                        else:
+                            logger.debug(
+                                "DB登録済みの将来Bot予約枠 (%s) が存在するため待機を継続します。",
+                                existing_future_id,
+                            )
+                            clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                            continue
+                    else:
+                        clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
+                        continue
+                if _should_skip_live_frame(
+                    nextLive,
+                    session,
+                    logger,
+                    managed_live_store=managed_live_store,
+                    expected_title=expected_title,
+                    on_non_bot_detected=on_non_bot_detected,
+                    program_info=next_info,
+                ):
                     clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
                     continue
-                nextLiveBegin = live.getStartTime(nextLive, session)
+                nextLiveBegin = live.parse_program_start_time(next_info)
+                if nextLiveBegin is None:
+                    nextLiveBegin = live.getStartTime(nextLive, session)
+                remaining_sec = (nextLiveBegin - datetime.now(timezone.utc)).total_seconds()
+                if remaining_sec > 60:
+                    clock.waitUntil(datetime.now(timezone.utc) + timedelta(seconds=60))
+                    continue
                 clock.waitUntil(nextLiveBegin)
                 is_fresh_frame = True
                 for i in range(6):
@@ -1729,9 +2367,19 @@ def run():
                 else:
                     logger.info("自動枠取りは無効です。次枠の予約はスキップします。")
 
-            if liveIDs[0] is None or _should_skip_live_frame(liveIDs[0], session, logger):
+            if liveIDs[0] is None or _should_skip_live_frame(
+                liveIDs[0],
+                session,
+                logger,
+                managed_live_store=managed_live_store,
+                expected_title=expected_title,
+                on_non_bot_detected=on_non_bot_detected,
+            ):
+                non_bot_live_active_ref[0] = liveIDs[0] is not None
+                current_live_id_ref[0] = None
                 clock.waitUntil(datetime.now(timezone.utc) + timedelta(minutes=1))
                 continue
+            non_bot_live_active_ref[0] = False
             if previous_live_id is not None and liveIDs[0] is not None and liveIDs[0] != previous_live_id:
                 is_fresh_frame = True
             logger.info("現枠: {0}, 次枠: {1}".format(liveIDs[0], liveIDs[1]))
@@ -1745,7 +2393,14 @@ def run():
                     database.clearNowPlaying()
                 elif currentQuote == get_specific_video_ids()[CLOSING]:
                     logger.info("エンディング動画の引用を検知しました")
-                    if liveIDs[1] is None or _should_skip_live_frame(liveIDs[1], session, logger):
+                    if liveIDs[1] is None or _should_skip_live_frame(
+                        liveIDs[1],
+                        session,
+                        logger,
+                        managed_live_store=managed_live_store,
+                        expected_title=expected_title,
+                        on_non_bot_detected=on_non_bot_detected,
+                    ):
                         logger.info(
                             "次枠が未予約またはBot管理外・休止期間のため、現在の枠終了まで待機します。"
                         )

@@ -20,7 +20,7 @@ along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from logging import getLogger
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import json
 import os
 import re
@@ -89,6 +89,24 @@ _WEEKDAY_MAP = {
 }
 RESERVE_BEFORE_END_MINUTES = 10
 BOT_LIVE_DESCRIPTION_MARKER = "Powered by STSen"
+BOT_LIVE_REQUIRED_CATEGORY = "動画紹介"
+
+
+def is_program_overlap_error(error_code: str) -> bool:
+    code = (error_code or "").strip().upper()
+    if not code or code == "OVERLAP_MAINTENANCE":
+        return False
+    return (
+        "OVERLAP" in code
+        or "CONFLICT" in code
+        or code in {"ALREADY_RESERVED", "PROGRAM_DUPLICATED"}
+    )
+
+
+def _intervals_overlap(
+    start_a: datetime, end_a: datetime, start_b: datetime, end_b: datetime
+) -> bool:
+    return start_a < end_b and start_b < end_a
 
 
 class NoReservationSlotError(RuntimeError):
@@ -430,7 +448,14 @@ def apply_event_pickup_to_live_metadata(
     return effective_title, merged_tags
 
 
-def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bool = True) -> Tuple[datetime, int]:
+def getNextReservationSlot(
+    now: Optional[datetime] = None,
+    include_lead_time: bool = True,
+    blocked_intervals: Optional[Iterable[Tuple[datetime, datetime]]] = None,
+    on_slot_skipped: Optional[
+        Callable[[datetime, datetime, Optional[datetime], Optional[datetime]], None]
+    ] = None,
+) -> Tuple[datetime, int]:
     """Return (start_time_utc, duration_minutes) for the next allowed reservation slot."""
     tz = _get_reserve_tz()
     default_duration = max(30, _get_conf_int("DURATION_OVERWRITE", 720))
@@ -441,6 +466,13 @@ def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bo
     blackout_periods = parse_reserve_blackout_periods()
     base_now = datetime.now(tz=tz) if now is None else now.astimezone(tz)
     threshold = base_now + timedelta(minutes=lead_minutes)
+    normalized_blocks: List[Tuple[datetime, datetime]] = []
+    if blocked_intervals:
+        for b_start, b_end in blocked_intervals:
+            bs_utc = b_start.astimezone(timezone.utc)
+            be_utc = b_end.astimezone(timezone.utc)
+            if be_utc > bs_utc:
+                normalized_blocks.append((bs_utc, be_utc))
 
     for day_offset in range(0, 367):
         target_date = base_now.date() + timedelta(days=day_offset)
@@ -459,8 +491,31 @@ def getNextReservationSlot(now: Optional[datetime] = None, include_lead_time: bo
 
         for hh, mm, duration in day_slots:
             candidate = datetime.combine(target_date, datetime_time(hour=hh, minute=mm, tzinfo=tz))
-            if candidate >= threshold:
-                return (candidate.astimezone(timezone.utc), duration)
+            if candidate < threshold:
+                continue
+            candidate_utc = candidate.astimezone(timezone.utc)
+            candidate_end_utc = candidate_utc + timedelta(minutes=duration)
+            overlapping = next(
+                (
+                    (b_start, b_end)
+                    for b_start, b_end in normalized_blocks
+                    if _intervals_overlap(candidate_utc, candidate_end_utc, b_start, b_end)
+                ),
+                None,
+            )
+            if overlapping is not None:
+                b_start, b_end = overlapping
+                getLogger(__name__).info(
+                    "予約候補スロット (%s 〜 %s) が既存の非Bot枠 (%s 〜 %s) と重複するためスキップします。",
+                    format_local_datetime(candidate_utc),
+                    format_local_datetime(candidate_end_utc),
+                    format_local_datetime(b_start),
+                    format_local_datetime(b_end),
+                )
+                if on_slot_skipped is not None:
+                    on_slot_skipped(candidate_utc, candidate_end_utc, b_start, b_end)
+                continue
+            return (candidate_utc, duration)
 
     raise NoReservationSlotError("E10 次の367日間に予約可能な放送枠がありません")
 
@@ -662,9 +717,9 @@ def takeReservation(
             response.raise_for_status()
         raise
 
-    if (
-        response.status_code == 400
-        and responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE"
+    error_code = str(responseMeta.get("errorCode", "") or "")
+    if response.status_code == 400 and (
+        error_code == "OVERLAP_MAINTENANCE" or is_program_overlap_error(error_code)
     ):
         return response
     if response.status_code > 399:
@@ -734,16 +789,41 @@ def _resolve_reserved_live_id(
     return None
 
 
+def _overlaps_any_interval(
+    start_utc: datetime,
+    end_utc: datetime,
+    intervals: List[Tuple[datetime, datetime]],
+) -> bool:
+    return any(_intervals_overlap(start_utc, end_utc, b_start, b_end) for b_start, b_end in intervals)
+
+
 def reserveLiveToGetOverMaintenance(
     liveDict: Dict[Any, Any],
     defaultStartTime: datetime,
     session: Session,
     default_duration: Optional[int] = None,
+    blocked_intervals: Optional[Iterable[Tuple[datetime, datetime]]] = None,
 ) -> List[str]:
     step_minutes = max(5, _get_conf_int("RESERVE_MAINTENANCE_STEP_MINUTES", 30))
     max_hours = max(1, _get_conf_int("RESERVE_MAINTENANCE_MAX_HOURS", 24))
     reserved_live_ids: List[str] = []
     seen_ids: set[str] = set()
+    normalized_blocks: List[Tuple[datetime, datetime]] = []
+    if blocked_intervals:
+        for b_start, b_end in blocked_intervals:
+            bs_utc = b_start.astimezone(timezone.utc)
+            be_utc = b_end.astimezone(timezone.utc)
+            if be_utc > bs_utc:
+                normalized_blocks.append((bs_utc, be_utc))
+
+    def _is_program_overlap_response(resp: Response) -> bool:
+        try:
+            meta = resp.json().get("meta", {})
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return isinstance(meta, dict) and is_program_overlap_error(
+            str(meta.get("errorCode", "") or "")
+        )
 
     if default_duration is not None:
         slot_end_time = defaultStartTime + timedelta(minutes=default_duration)
@@ -759,6 +839,15 @@ def reserveLiveToGetOverMaintenance(
             getLogger(__name__).warning("W21 枠予約アボート")
         else:
             while currentDuration >= 30:
+                candidate_end = defaultStartTime + timedelta(minutes=currentDuration)
+                if _overlaps_any_interval(defaultStartTime, candidate_end, normalized_blocks):
+                    currentDuration -= step_minutes
+                    getLogger(__name__).info(
+                        "メンテ回避短縮スキップ (既存枠重複): %s (%d分)",
+                        defaultStartTime.isoformat(),
+                        currentDuration,
+                    )
+                    continue
                 resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
                 if resp.status_code == 201:
                     reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
@@ -766,6 +855,13 @@ def reserveLiveToGetOverMaintenance(
                         reserved_live_ids.append(reserved_id)
                         seen_ids.add(reserved_id)
                     first_reserved = True
+                    break
+                if resp.status_code == 400 and _is_program_overlap_response(resp):
+                    getLogger(__name__).info(
+                        "メンテ回避短縮中に他枠との重複応答を検知したため中断します: %s (%d分)",
+                        defaultStartTime.isoformat(),
+                        currentDuration,
+                    )
                     break
                 currentDuration -= step_minutes
                 getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
@@ -785,6 +881,15 @@ def reserveLiveToGetOverMaintenance(
             liveDuration = int((slot_end_time - currentStartTime).total_seconds()) // 60
             if liveDuration < 30:
                 break
+            candidate_end = currentStartTime + timedelta(minutes=liveDuration)
+            if _overlaps_any_interval(currentStartTime, candidate_end, normalized_blocks):
+                currentStartTime += timedelta(minutes=step_minutes)
+                getLogger(__name__).info(
+                    "メンテ回避シフトスキップ (既存枠重複): %s (%d分)",
+                    currentStartTime.isoformat(),
+                    liveDuration,
+                )
+                continue
             resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
             if resp.status_code == 201:
                 reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
@@ -792,6 +897,14 @@ def reserveLiveToGetOverMaintenance(
                     reserved_live_ids.append(reserved_id)
                     seen_ids.add(reserved_id)
                 break
+            if resp.status_code == 400 and _is_program_overlap_response(resp):
+                currentStartTime += timedelta(minutes=step_minutes)
+                getLogger(__name__).info(
+                    "メンテ回避シフト中に他枠との重複応答を検知しスキップ: %s (%d分)",
+                    currentStartTime.isoformat(),
+                    liveDuration,
+                )
+                continue
             currentStartTime += timedelta(minutes=step_minutes)
             getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
         else:
@@ -808,12 +921,28 @@ def reserveLiveToGetOverMaintenance(
         getLogger(__name__).warning("W21 枠予約アボート")
     else:
         while currentDuration >= 30:
+            candidate_end = defaultStartTime + timedelta(minutes=currentDuration)
+            if _overlaps_any_interval(defaultStartTime, candidate_end, normalized_blocks):
+                currentDuration -= step_minutes
+                getLogger(__name__).info(
+                    "メンテ回避短縮スキップ (既存枠重複): %s (%d分)",
+                    defaultStartTime.isoformat(),
+                    currentDuration,
+                )
+                continue
             resp = takeReservation(dict(liveDict), defaultStartTime, currentDuration, session)
             if resp.status_code == 201:
                 reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
                 if reserved_id and reserved_id not in seen_ids:
                     reserved_live_ids.append(reserved_id)
                     seen_ids.add(reserved_id)
+                break
+            if resp.status_code == 400 and _is_program_overlap_response(resp):
+                getLogger(__name__).info(
+                    "メンテ回避短縮中に他枠との重複応答を検知したため中断します: %s (%d分)",
+                    defaultStartTime.isoformat(),
+                    currentDuration,
+                )
                 break
             currentDuration -= step_minutes
             getLogger(__name__).info("メンテ回避短縮再試行: %s (%d分)", defaultStartTime.isoformat(), currentDuration)
@@ -839,6 +968,15 @@ def reserveLiveToGetOverMaintenance(
         if liveDuration < 30:
             currentStartTime += timedelta(minutes=step_minutes)
             continue
+        candidate_end = currentStartTime + timedelta(minutes=liveDuration)
+        if _overlaps_any_interval(currentStartTime, candidate_end, normalized_blocks):
+            currentStartTime += timedelta(minutes=step_minutes)
+            getLogger(__name__).info(
+                "メンテ回避シフトスキップ (既存枠重複): %s (%d分)",
+                currentStartTime.isoformat(),
+                liveDuration,
+            )
+            continue
         resp = takeReservation(dict(liveDict), currentStartTime, liveDuration, session)
         if resp.status_code == 201:
             reserved_id = _resolve_reserved_live_id(resp, session, seen_ids)
@@ -846,6 +984,14 @@ def reserveLiveToGetOverMaintenance(
                 reserved_live_ids.append(reserved_id)
                 seen_ids.add(reserved_id)
             break
+        if resp.status_code == 400 and _is_program_overlap_response(resp):
+            currentStartTime += timedelta(minutes=step_minutes)
+            getLogger(__name__).info(
+                "メンテ回避シフト中に他枠との重複応答を検知しスキップ: %s (%d分)",
+                currentStartTime.isoformat(),
+                liveDuration,
+            )
+            continue
         currentStartTime += timedelta(minutes=step_minutes)
         getLogger(__name__).info("メンテ回避シフト再試行: %s (%d分)", currentStartTime.isoformat(), liveDuration)
     else:
@@ -854,42 +1000,98 @@ def reserveLiveToGetOverMaintenance(
 
 
 def reserveLive(
-    title: str, communityId: str, tags: List[str], session: Session
+    title: str,
+    communityId: str,
+    tags: List[str],
+    session: Session,
+    *,
+    blocked_intervals: Optional[Iterable[Tuple[datetime, datetime]]] = None,
+    on_slot_skipped: Optional[
+        Callable[[datetime, datetime, Optional[datetime], Optional[datetime]], None]
+    ] = None,
+    max_overlap_skips: int = 5,
 ) -> List[str]:
-    try:
-        startTime, duration = getNextReservationSlot()
-    except NoReservationSlotError:
-        getLogger(__name__).warning("予約可能な放送枠がないため、枠予約をスキップします")
-        return []
-    event_pickup = get_event_pickup_for_slot(startTime)
-    effective_title, effective_tags = apply_event_pickup_to_live_metadata(
-        title, tags, event_pickup
-    )
-    liveDict = generateLiveDict(effective_title, communityId, effective_tags)
-    getLogger(__name__).info(
-        "次枠予約を実行します: start=%s (UTC), duration=%d分",
-        startTime.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        duration,
-    )
+    search_from: Optional[datetime] = None
+    attempts = max(1, max_overlap_skips + 1)
 
-    response = takeReservation(dict(liveDict), startTime, duration, session)
-    responseJson: dict = response.json()
-    responseMeta: dict = responseJson.get("meta", {})
-    if responseMeta.get("status", 0) not in [201, 400]:
-        getLogger(__name__).warning("W20 枠予約失敗 {0}".format(responseJson))
-        response.raise_for_status()
-        return []
-    elif responseMeta["status"] == 201:
-        getLogger(__name__).info("予約完了/{0}".format(responseJson))
-        reserved_id = _resolve_reserved_live_id(response, session)
-        return [reserved_id] if reserved_id else []
-    elif responseMeta.get("errorCode", "") == "OVERLAP_MAINTENANCE":
-        return reserveLiveToGetOverMaintenance(
-            liveDict, startTime, session, default_duration=duration
+    for attempt in range(attempts):
+        try:
+            if (
+                search_from is None
+                and not blocked_intervals
+                and on_slot_skipped is None
+            ):
+                startTime, duration = getNextReservationSlot()
+            else:
+                slot_kwargs: Dict[str, Any] = {}
+                if search_from is not None:
+                    slot_kwargs["now"] = search_from
+                    slot_kwargs["include_lead_time"] = False
+                if blocked_intervals:
+                    slot_kwargs["blocked_intervals"] = blocked_intervals
+                if on_slot_skipped is not None:
+                    slot_kwargs["on_slot_skipped"] = on_slot_skipped
+                startTime, duration = getNextReservationSlot(**slot_kwargs)
+        except NoReservationSlotError:
+            getLogger(__name__).warning("予約可能な放送枠がないため、枠予約をスキップします")
+            return []
+
+        event_pickup = get_event_pickup_for_slot(startTime)
+        effective_title, effective_tags = apply_event_pickup_to_live_metadata(
+            title, tags, event_pickup
         )
-    else:
+        liveDict = generateLiveDict(effective_title, communityId, effective_tags)
+        getLogger(__name__).info(
+            "次枠予約を実行します: start=%s (UTC), duration=%d分",
+            startTime.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            duration,
+        )
+
+        response = takeReservation(dict(liveDict), startTime, duration, session)
+        responseJson: dict = response.json()
+        responseMeta: dict = responseJson.get("meta", {})
+        status = responseMeta.get("status", 0)
+        error_code = str(responseMeta.get("errorCode", "") or "")
+
+        if status not in [201, 400]:
+            getLogger(__name__).warning("W20 枠予約失敗 {0}".format(responseJson))
+            response.raise_for_status()
+            return []
+        if status == 201:
+            getLogger(__name__).info("予約完了/{0}".format(responseJson))
+            reserved_id = _resolve_reserved_live_id(response, session)
+            return [reserved_id] if reserved_id else []
+        if error_code == "OVERLAP_MAINTENANCE":
+            return reserveLiveToGetOverMaintenance(
+                liveDict,
+                startTime,
+                session,
+                default_duration=duration,
+                blocked_intervals=blocked_intervals,
+            )
+        if is_program_overlap_error(error_code):
+            slot_end = startTime + timedelta(minutes=duration)
+            getLogger(__name__).info(
+                "予約候補スロット (%s 〜 %s) が既存枠と重複したため (%s) 次のスロットを試行します (%d/%d)。",
+                format_local_datetime(startTime),
+                format_local_datetime(slot_end),
+                error_code,
+                attempt + 1,
+                attempts,
+            )
+            if on_slot_skipped is not None:
+                on_slot_skipped(startTime, slot_end, None, None)
+            search_from = startTime + timedelta(minutes=1)
+            continue
+
         response.raise_for_status()
         return []
+
+    getLogger(__name__).warning(
+        "既存枠との重複が %d 回連続したため、今回の枠予約を中断します。",
+        attempts,
+    )
+    return []
 
 
 @retry(
@@ -943,8 +1145,8 @@ def getEndTime(liveId: str, session: Session) -> datetime:
 )
 def getProgramInfo(liveId: str, session: Session) -> Optional[Dict[str, Any]]:
     url = "https://live2.nicovideo.jp/unama/watch/{0}/programinfo".format(liveId)
-    header = {"User-Agent": UserAgent}
-    response = get(url, headers=header, cookies=session.cookie)
+    header = {"User-Agent": get_user_agent()}
+    response = get(url, headers=header, cookies=session.cookie, timeout=DEFAULT_TIMEOUT)
     if response.status_code == 401:
         session.login()
         raise ReLoggedIn("L06 ログインセッション更新")
@@ -955,9 +1157,138 @@ def getProgramInfo(liveId: str, session: Session) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def isBotManagedLive(liveId: str, session: Session) -> bool:
-    info = getProgramInfo(liveId, session)
+def parse_program_start_time(info: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    if not isinstance(info, dict):
+        return None
+    raw_begin = info.get("beginAt")
+    if raw_begin is None or isinstance(raw_begin, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(int(raw_begin), timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def parse_program_time_range(
+    info: Optional[Dict[str, Any]],
+) -> Optional[Tuple[datetime, datetime]]:
+    if not isinstance(info, dict):
+        return None
+    start_utc = parse_program_start_time(info)
+    raw_end = info.get("endAt")
+    if start_utc is None or raw_end is None or isinstance(raw_end, bool):
+        return None
+    try:
+        end_utc = datetime.fromtimestamp(int(raw_end), timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if end_utc <= start_utc:
+        return None
+    return (start_utc, end_utc)
+
+
+def is_program_ended(info: Optional[Dict[str, Any]]) -> bool:
     if info is None:
-        return False
-    description = str(info.get("description") or "")
-    return BOT_LIVE_DESCRIPTION_MARKER in description
+        return True
+    status = str(info.get("status") or "").strip().lower()
+    return status in {"end", "ended", "closed"}
+
+
+def _extract_program_categories(info: Dict[str, Any]) -> List[str]:
+    categories: List[str] = []
+
+    def _add(item: Any) -> None:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in categories:
+                categories.append(cleaned)
+        elif isinstance(item, dict):
+            for key in ("name", "label", "id"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    cleaned = val.strip()
+                    if cleaned not in categories:
+                        categories.append(cleaned)
+                    break
+
+    raw_categories = info.get("categories")
+    if isinstance(raw_categories, (list, tuple, set)):
+        for entry in raw_categories:
+            _add(entry)
+    elif raw_categories is not None:
+        _add(raw_categories)
+
+    raw_category = info.get("category")
+    if raw_category is not None:
+        _add(raw_category)
+
+    return categories
+
+
+def _normalize_title_text(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def evaluate_bot_managed_live(
+    liveId: str,
+    session: Session,
+    *,
+    managed_live_ids: Optional[Iterable[str]] = None,
+    expected_title: Optional[str] = None,
+    info: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    cleaned_id = (liveId or "").strip()
+    if not cleaned_id:
+        return (False, "枠IDが空のためスキップ", None)
+
+    program_info = getProgramInfo(cleaned_id, session) if info is None else info
+    if not isinstance(program_info, dict):
+        return (False, "番組情報を取得できないためスキップ", None)
+
+    managed_set = {
+        str(lid).strip()
+        for lid in (managed_live_ids or ())
+        if isinstance(lid, str) and lid.strip()
+    }
+    if cleaned_id in managed_set:
+        return (True, "DB登録済みのBot予約枠", program_info)
+
+    raw_expected_title = (
+        expected_title
+        if expected_title is not None
+        else _get_conf("LIVE_TITLE", default="")
+    )
+    target_title = _normalize_title_text(raw_expected_title)
+    actual_title = _normalize_title_text(str(program_info.get("title") or ""))
+    description = str(program_info.get("description") or "")
+    categories = _extract_program_categories(program_info)
+
+    failed: List[str] = []
+    if not target_title or target_title not in actual_title:
+        failed.append("タイトル不一致")
+    if BOT_LIVE_DESCRIPTION_MARKER not in description:
+        failed.append("説明文マーカーなし")
+    if BOT_LIVE_REQUIRED_CATEGORY not in categories:
+        failed.append("カテゴリ不一致")
+
+    if not failed:
+        return (True, "メタデータ3条件一致（タイトル・説明文・カテゴリ）", program_info)
+    return (False, f"Bot管理外枠 ({', '.join(failed)})", program_info)
+
+
+def isBotManagedLive(
+    liveId: str,
+    session: Session,
+    *,
+    managed_live_ids: Optional[Iterable[str]] = None,
+    expected_title: Optional[str] = None,
+    info: Optional[Dict[str, Any]] = None,
+) -> bool:
+    is_managed, _, _ = evaluate_bot_managed_live(
+        liveId,
+        session,
+        managed_live_ids=managed_live_ids,
+        expected_title=expected_title,
+        info=info,
+    )
+    return is_managed
