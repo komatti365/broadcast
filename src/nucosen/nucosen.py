@@ -23,6 +23,7 @@ import collections
 import json
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -1963,7 +1964,18 @@ def start_reservation_monitor(
 
 def run():
     logger = getLogger(__name__)
+    clock.reset_shutdown()
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_shutdown_signal(_signum, _frame):
+            clock.request_shutdown()
+            raise SystemExit(0)
 
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_shutdown_signal)
+
+    comment_request_stop = None
     try:
         database = db.RestDbIo()
         settings_keys = _SETTINGS_KEYS
@@ -3109,9 +3121,18 @@ def run():
             current_live_id_ref[0] = None
             logger.info("放送が終了しました: {0}".format(currentLiveId))
             previous_live_id = currentLiveId
+    except SystemExit:
+        if comment_request_stop is not None:
+            comment_request_stop.set()
+        if clock.is_shutdown_requested():
+            logger.info("終了シグナルを受信したため安全に終了します。")
+        raise
     except Exception:
-        if "comment_request_stop" in locals() and comment_request_stop is not None:
+        if comment_request_stop is not None:
             comment_request_stop.set()
         t = format_exc()
         logger.critical("例外がキャッチされませんでした\n```\n{0}\n```".format(t))
         sys.exit(1)
+    finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)

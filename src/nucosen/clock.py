@@ -17,11 +17,31 @@ You should have received a copy of the GNU Affero General Public License
 along with NUCOSen Broadcast.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+import threading
 from datetime import datetime, timezone
-from time import sleep
+
+_shutdown_event = threading.Event()
+
+
+def request_shutdown() -> None:
+    _shutdown_event.set()
+
+
+def is_shutdown_requested() -> bool:
+    return _shutdown_event.is_set()
+
+
+def reset_shutdown() -> None:
+    _shutdown_event.clear()
 
 
 def waitUntil(limit: datetime):
+    if _shutdown_event.is_set():
+        raise SystemExit(0)
     timeDelta = limit - datetime.now(timezone.utc)
     deltaSeconds = timeDelta.total_seconds()
-    sleep(deltaSeconds if deltaSeconds > 0 else 0)
+    if deltaSeconds > 0:
+        if _shutdown_event.wait(timeout=deltaSeconds):
+            raise SystemExit(0)
+    elif _shutdown_event.is_set():
+        raise SystemExit(0)
